@@ -58,7 +58,7 @@ def _read_bg(path: str) -> np.ndarray:
         comments = []
     for c in comments:
         parts = str(c).split()
-        if len(parts) == 4 and parts[:2] == ["parallax", "background"]:
+        if len(parts) == 5 and parts[:2] == ["parallax", "background"]:
             rgb = np.array([float(x) for x in parts[2:]], float)
             if rgb.size == 3:
                 return np.clip(rgb / 255.0, 0.0, 1.0)
