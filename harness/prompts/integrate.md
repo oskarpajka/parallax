@@ -11,3 +11,9 @@ Goal:
 Fix module bugs where needed, keep interfaces stable. Commit often; do NOT push. End with a summary.
 
 Also honor the 'Performance & platforms' section of AGENTS.md (Windows/macOS/Linux, fast on NVIDIA RTX via a local CUDA backend, WebGPU viewer with WebGL2 fallback).
+
+Known issues to fix (found by the architect):
+- viewer: the synthetic scene renders as a tiny dot. Initial camera must fit the splat bounds (robust
+  percentile bbox) and default to the first webcam's viewpoint (from its K/R/t); splat size/opacity must be
+  visible; webcams' projected frames ON by default.
+- parallax/projection.py is still a stub; background passes only 50% of its tests. Implement/fix both.
