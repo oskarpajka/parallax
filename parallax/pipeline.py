@@ -46,6 +46,7 @@ _MIN_CAMS = 2
 
 
 def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "auto",
+        splat_iters: int | None = None,
         splat_backend: str = "auto", blur_backend: str = "auto", frames_per_cam: int = 30,
         resume: bool = False, grab_only: bool = False, max_cams: int | None = None,
         probe_frames: int = 5, probe_interval_s: float = 6.0,
@@ -112,7 +113,7 @@ def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "aut
         raise RuntimeError(f"pose estimation registered only {len(poses.poses)} camera(s); "
                            f"need >= {_MIN_CAMS}")
 
-    iters = max(30, min(2000, int(minutes * 150)))
+    iters = max(30, int(splat_iters)) if splat_iters else max(30, min(2000, int(minutes * 150)))
     ply_path = out / "scene.ply"
     scale = splat_scale if splat_scale is not None else _default_splat_scale(splat_backend)
     views, view_poses = _splat_views(blurred, poses.poses, scale)
@@ -471,6 +472,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="splat count cap (default: fits the training GPU, e.g. 100k on T4)")
     p.add_argument("--splat-scale", type=float, default=None,
                    help="downscale splat training views (default: auto, 0.5 on <=16GB GPUs)")
+    p.add_argument("--splat-iters", type=int, default=None,
+                   help="splat optimizer steps (default: auto, capped at 2000)")
     p.add_argument("--pose-backend", default="auto")
     p.add_argument("--splat-backend", default="auto")
     p.add_argument("--blur-backend", default="auto")
@@ -493,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
                     frames_per_cam=args.frames_per_cam, resume=args.resume,
                     grab_only=args.grab_only, max_cams=args.max_cams,
                     probe_frames=args.probe_frames, max_gaussians=args.max_gaussians,
-                    splat_scale=args.splat_scale)
+                    splat_scale=args.splat_scale, splat_iters=args.splat_iters)
     finally:
         if srv is not None:
             srv.shutdown()
