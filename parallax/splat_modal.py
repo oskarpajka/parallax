@@ -35,9 +35,11 @@ def _image():
         .apt_install("g++", "git")
         .pip_install("ninja")
         .pip_install(_TORCH, index_url=_TORCH_INDEX)
-        .pip_install("numpy>=2.1,<2.2", "scipy", _GSPLAT)
+        .pip_install("numpy>=2.1,<2.2", "scipy", "packaging", _GSPLAT)
         .run_commands(          # JIT-compile the gsplat CUDA extension into the image
-            "python -c 'import gsplat, torch; print(gsplat.__version__, torch.__version__)'")
+            "python -c 'import gsplat.cuda._backend; print(gsplat.__version__)'",
+            # no GPU in the builder: predeclare the archs we may run on
+            env={"TORCH_CUDA_ARCH_LIST": "7.5;8.0;8.6;8.9;9.0+PTX"})
         .add_local_python_source("parallax")
     )
 

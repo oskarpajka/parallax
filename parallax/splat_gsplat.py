@@ -186,7 +186,7 @@ def train(images: dict, poses: dict, points: np.ndarray, colors: np.ndarray,
             params["means"], params["quats"], params["scales"].exp(),
             params["opacities"].sigmoid(), rgb[None],
             view["viewmat"][None], view["K"][None], view["w"], view["h"],
-            backgrounds=bg[None], packed=True, absgrad=True)
+            backgrounds=bg, packed=True, absgrad=True)
         return colors[0, ..., :3], alphas[0], info
 
     @torch.no_grad()
@@ -308,5 +308,5 @@ def render(g: dict, pose, bg=None, device=None) -> np.ndarray:
         xyz, quats, scales, opacities, rgb[None],
         torch.as_tensor(w2c, device=device)[None],
         torch.as_tensor(np.asarray(pose.K, np.float32), device=device)[None],
-        w, h, backgrounds=torch.as_tensor(bg_t, device=device)[None], packed=True)
+        w, h, backgrounds=torch.as_tensor(bg_t, device=device), packed=True)
     return colors[0, ..., :3].cpu().numpy()
