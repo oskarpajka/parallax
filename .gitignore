@@ -1,0 +1,5 @@
+run/
+STOP
+__pycache__/
+*.pyc
+.pytest_cache/

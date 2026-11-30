@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Budgeted Modal gate. Agents have NO Modal token; they must run GPU work through this:
+
+    pmodal [--gpu T4] [--minutes 15] -- <command ...>     e.g. pmodal -- pytest -m modal tests/test_pose.py
+
+Your Modal code must read the GPU type from env PARALLAX_GPU (we set it). Only T4 is allowed unless
+PARALLAX_FINAL=1. Wall time x GPU rate is charged to spend.csv. Refuses when the per-job cap
+(PARALLAX_JOB_MODAL_CAP, USD) or the global cap is reached."""
+import os, subprocess, sys, time
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common import GPU_RATE, MODAL_CAP, RUN, STOP, ROOT, job_modal_total, record, totals
+
+args = sys.argv[1:]
+gpu, minutes = "T4", 15.0
+while args and args[0] != "--":
+    a = args.pop(0)
+    if a == "--gpu":
+        gpu = args.pop(0)
+    elif a == "--minutes":
+        minutes = float(args.pop(0))
+if args and args[0] == "--":
+    args.pop(0)
+if not args:
+    sys.exit(__doc__)
+final = os.environ.get("PARALLAX_FINAL") == "1"
+if not final and gpu != "T4":
+    sys.exit("pmodal: only T4 allowed outside the final reconstruction run")
+if gpu not in GPU_RATE or gpu == "H100":
+    sys.exit(f"pmodal: gpu must be one of T4, A10G, A100, A100-80GB (final only)")
+job = os.environ.get("PARALLAX_JOB_ID", "manual")
+job_cap = float(os.environ.get("PARALLAX_JOB_MODAL_CAP", "0.5"))
+_, total = totals()
+spent_job = job_modal_total(job)
+if STOP.exists() or (RUN / "STOP_MODAL").exists():
+    sys.exit("pmodal: Modal stopped by kill switch")
+if total >= MODAL_CAP:
+    sys.exit(f"pmodal: global Modal cap reached (${total:.2f})")
+rate = GPU_RATE[gpu] * 1.15  # + CPU/mem overhead
+left = min(job_cap - spent_job, MODAL_CAP - total)
+if left <= 0.02:
+    sys.exit(f"pmodal: this job's Modal budget is used up (${spent_job:.2f})")
+limit_s = min(minutes * 60, left / rate * 3600)
+env = dict(os.environ, PARALLAX_GPU=gpu)
+for line in open(RUN / ".modal_env") if (RUN / ".modal_env").exists() else []:
+    k, _, v = line.strip().partition("=")
+    if k:
+        env[k] = v
+t0 = time.time()
+try:
+    rc = subprocess.run(args, env=env, timeout=limit_s).returncode
+except subprocess.TimeoutExpired:
+    print(f"pmodal: killed after {limit_s/60:.1f} min (budget/time limit)", file=sys.stderr)
+    rc = 124
+cost = (time.time() - t0) / 3600 * rate
+m, d = record("modal", job, gpu, cost)
+print(f"pmodal: charged ${cost:.3f} ({gpu}); job ${spent_job+cost:.2f}/{job_cap}; total ${d:.2f}", file=sys.stderr)
+sys.exit(rc)

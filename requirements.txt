@@ -1,0 +1,13 @@
+numpy
+scipy
+opencv-python-headless
+opencv-contrib-python-headless
+scikit-image
+pillow
+requests
+yt-dlp
+pytest
+pytest-timeout
+plyfile
+modal[api-proxy-support]
+playwright
