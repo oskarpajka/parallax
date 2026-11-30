@@ -175,7 +175,7 @@ def train(images: dict, poses: dict, points: np.ndarray, colors: np.ndarray,
     eval_every = max(50, iters // 10)
     best = dict(psnr=-1e9, state=None, val=None)
     rng = np.random.default_rng(0)
-    deg_step = max(1, iters // (sh_degree + 1))
+    deg_step = 1000                   # INRIA: one SH degree per 1000 steps
 
     def render_view(view, deg):
         sh = torch.cat([params["sh0"], params["shN"]], dim=1)
