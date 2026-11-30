@@ -263,9 +263,19 @@ async def grade(path, tests, timeout=900):
 
 async def best_of(S, name, n, prompt_name, tests, start, out_branch, prio=5, max_price=2.5, modal_cap=0.4, **kw):
     """Spawn n agents in worktrees, grade by tests, 2 reviewers break ties, winner -> out_branch."""
+    prev = RUN / "results" / f"{name}.json"
+    if prev.exists() and sh(["git", "rev-parse", "--verify", out_branch]).returncode == 0:
+        res = json.loads(prev.read_text()); win = max(res, key=lambda r: r["tests"])
+        log(f"best_of {name}: resumed winner {win['branch']} tests={win['tests']:.2f}")
+        return win
     futs, paths = [], []
     for i in range(n):
         br = f"cand/{name}/{i}"
+        jid = f"b-{name}-{i}"
+        done = (RUN / "jobs" / jid / "out" / "export.json").exists() and (WT / f"{name}-{i}").exists() and \
+            sh(["git", "rev-list", "--count", f"{start}..{br}"]).stdout.strip() not in ("", "0")
+        if done:
+            paths.append((br, WT / f"{name}-{i}")); continue
         path = worktree(f"{name}-{i}", br, start)
         paths.append((br, path))
         futs.append(S.submit(dict(id=f"b-{name}-{i}", cwd=str(path), max_price=max_price, max_turns=150,
@@ -304,8 +314,11 @@ async def best_of(S, name, n, prompt_name, tests, start, out_branch, prio=5, max
     return win
 
 
+N_OVERRIDE = {"projection": 4, "viewer": 4}
+
+
 async def build(S, modules, n):
-    wins = await asyncio.gather(*[best_of(S, m, n, "build.md", f"tests/test_{m}.py", BASE, f"candidate/{m}",
+    wins = await asyncio.gather(*[best_of(S, m, N_OVERRIDE.get(m, n), "build.md", f"tests/test_{m}.py", BASE, f"candidate/{m}",
                                           modal_cap=0.5 if m in MODAL_MODULES else 0.05) for m in modules])
     st = state_get().get("modules_done", {})
     st.update({m: round(w["tests"], 2) for m, w in zip(modules, wins)})
@@ -348,7 +361,7 @@ async def filler(S, start_idx=0):
         if len(S.q) > 4:
             await asyncio.sleep(20); continue
         k += 1
-        kind = k % 3
+        kind = 1 + k % 2
         if kind == 0:
             batch = list(itertools.islice(extra, 8))
             if batch:
@@ -408,7 +421,7 @@ async def main(a):
         await rank_places()
     else:
         async def p1():
-            await discovery(S, [(c, s) for c in CITIES[:20] for s in (SOURCES[0], SOURCES[1], SOURCES[3], SOURCES[5])])
+            pass  # discovery budget reallocated to the pipeline (owner decision)
             await rank_places()
         async def p2():
             await build(S, MODULES, a.n)
