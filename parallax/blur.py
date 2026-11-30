@@ -2,7 +2,7 @@
 
 Backends
 - ``cpu``/``local``: pure OpenCV — Haar cascade faces (alt2 primary, default-cascade recall
-  fallback, two-scale confirmation for confidence) plus a gradient-based plate heuristic.
+  fallback, cheap crop re-detection for confidence) plus a gradient-based plate heuristic.
   No NN weights ship with the repo and pip OpenCV has no CUDA DNN build, so the local detector
   deliberately stays CPU/portable (OpenCV internal threading); cross-platform by construction.
   If a YuNet ONNX is already cached locally (see ``local_model_path``) ``local`` upgrades to it.
@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import os
 import warnings
-from typing import Iterable
 
 import cv2
 import numpy as np
@@ -205,17 +204,30 @@ def _detect_faces_haar(gray: np.ndarray) -> list[dict]:
              "score": _verify_face(gray, b, fallback)} for b in boxes]
 
 
-def _detect_faces_yunet_local(rgb: np.ndarray, model_path: str) -> list[dict] | None:
-    """YuNet via OpenCV when a model file is already available locally (no download here)."""
-    h, w = rgb.shape[:2]
-    det = cv2.FaceDetectorYN.create(model_path, "", (w, h), score_threshold=_YUNET_SCORE,
+def _yunet_detections(bgr: np.ndarray, model_path: str) -> list[dict]:
+    """Shared YuNet inference (OpenCV Zoo model): boxes in [x0,y0,x1,y1] + score per face.
+
+    The model wants input strides of 32, so frames are replicated-padded to the next
+    multiple of 32 on the bottom/right; boxes are unaffected by that padding.
+    """
+    h, w = bgr.shape[:2]
+    ph, pw = ((h + 31) // 32) * 32, ((w + 31) // 32) * 32
+    det = cv2.FaceDetectorYN.create(model_path, "", (pw, ph), score_threshold=_YUNET_SCORE,
                                     nms_threshold=0.3, top_k=5000)
-    det.setInputSize((w, h))
-    _, faces = det.detect(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    det.setInputSize((pw, ph))
+    if (ph, pw) != (h, w):
+        bgr = cv2.copyMakeBorder(bgr, 0, ph - h, 0, pw - w, cv2.BORDER_REPLICATE)
+    _, faces = det.detect(bgr)
     if faces is None:
         return []
-    return [{"label": "face", "box": [float(f[0]), float(f[1]), float(f[0] + f[2]), float(f[1] + f[3])],
+    return [{"label": "face",
+             "box": [float(f[0]), float(f[1]), float(f[0] + f[2]), float(f[1] + f[3])],
              "score": float(f[14])} for f in np.atleast_2d(faces)]
+
+
+def _detect_faces_yunet_local(rgb: np.ndarray, model_path: str) -> list[dict]:
+    """YuNet via OpenCV when a model file is already available locally (no download here)."""
+    return _yunet_detections(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), model_path)
 
 
 def _detect_plates_haar_like(rgb: np.ndarray) -> list[dict]:
@@ -286,38 +298,33 @@ def _detect_faces_modal(rgb: np.ndarray) -> list[dict]:
 
     gpu = _MODAL_GPU.get((os.environ.get("PARALLAX_GPU") or "T4").strip(), "T4")
     volume = modal.Volume.from_name("parallax-weights", create_if_missing=True)
-    image = modal.Image.debian_slim(python_version="3.11").pip_install(
-        "numpy", "opencv-python-headless")
+    image = (modal.Image.debian_slim(python_version="3.13")  # match the caller's interpreter
+             .pip_install("numpy", "opencv-python-headless")
+             .add_local_python_source("parallax"))
 
     app = modal.App("parallax-blur", image=image)
 
-    @app.function(gpu=gpu, timeout=540, volumes={"/weights": volume})
+    @app.function(serialized=True, gpu=gpu, timeout=540, volumes={"/weights": volume})
     def _yunet_faces(png: bytes) -> list[list[float]]:
         import urllib.request
         from pathlib import Path
+
+        from parallax.blur import _yunet_detections
 
         path = Path("/weights") / _YUNET_NAME
         if not path.is_file():
             path.parent.mkdir(parents=True, exist_ok=True)
             urllib.request.urlretrieve(_YUNET_URL, path)
             try:
-                modal.Volume.get_current().commit()
+                volume.commit()  # persist for later runs; a miss only costs a re-download
             except Exception:
-                pass  # cache miss next run, detection still works
+                pass
         buf = np.frombuffer(png, np.uint8)
         bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError("could not decode frame")
-        h, w = bgr.shape[:2]
-        ph, pw = ((h + 31) // 32) * 32, ((w + 31) // 32) * 32  # model wants /32 strides
-        det = cv2.FaceDetectorYN.create(str(path), "", (pw, ph), score_threshold=_YUNET_SCORE,
-                                        nms_threshold=0.3, top_k=5000)
-        det.setInputSize((pw, ph))
-        _, faces = det.detect(cv2.copyMakeBorder(bgr, 0, ph - h, 0, pw - w, cv2.BORDER_REPLICATE))
-        if faces is None:
-            return []
-        return [[float(f[0]), float(f[1]), float(f[0] + f[2]), float(f[1] + f[3]), float(f[14])]
-                for f in np.atleast_2d(faces)]
+        return [[d["box"][0], d["box"][1], d["box"][2], d["box"][3], d["score"]]
+                for d in _yunet_detections(bgr, str(path))]
 
     ok, buf = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
     if not ok:
