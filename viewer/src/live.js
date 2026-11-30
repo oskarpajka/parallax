@@ -2,6 +2,9 @@
  *
  * Kinds (scene.json "live": {type, url, refresh_s}):
  * - snapshot: poll a JPEG endpoint every refresh_s seconds.
+ * - page: same as snapshot — a URL that returns a still image (e.g. a camera's
+ *   public API image endpoint); if it does not decode as an image we fall back
+ *   to the static frame.
  * - mjpeg: <img> decodes the multipart stream; we snapshot it periodically
  *   (ImageBitmap from the <img> keeps the canvas free of extra DOM nodes and
  *   works without internal offscreen canvases).
@@ -9,12 +12,14 @@
  *   frames pulled via requestVideoFrameCallback.
  * - none / missing: fetch the static "frame" image once.
  *
+ * The app's live/stale badge reads `wantsLive`, `lastOk` (ms timestamp of the
+ * last successfully delivered live frame) and `refreshS`.
+ *
  * Cross-origin sources must send CORS headers (textures are read back by the
  * GPU); on any failure we fall back to the static frame.
  */
 
-async function blobToBitmap(blob) {  return createImageBitmap(blob, { premultiplyAlpha: 'none' });
-}
+async function blobToBitmap(blob) {  return createImageBitmap(blob, { premultiplyAlpha: 'none' }); }
 
 async function fetchBitmap(url) {
   const res = await fetch(url, { mode: 'cors', cache: 'no-store' });
@@ -46,6 +51,11 @@ export class LiveFeed {
     this.stopped = false;
     this.video = null;
     this.img = null;
+    const live = cam.live && cam.live.type !== 'none' ? cam.live : null;
+    this.wantsLive = Boolean(live && live.url);
+    this.refreshS = (live && live.refresh_s) || 5;
+    this.lastOk = 0;            // performance.now() of the last live frame
+    this.failures = 0;           // consecutive live failures (poll back-off)
   }
 
   start() {
@@ -55,7 +65,7 @@ export class LiveFeed {
     const live = this.cam.live && this.cam.live.type !== 'none' ? this.cam.live : null;
     if (!live || !live.url) {
       this.fetchStatic();
-    } else if (live.type === 'snapshot') {
+    } else if (live.type === 'snapshot' || live.type === 'page') {
       this.pollSnapshots(live.url, live.refresh_s);
     } else if (live.type === 'mjpeg') {
       this.streamMjpeg(live.url, live.refresh_s);
@@ -84,9 +94,24 @@ export class LiveFeed {
     if (this.onError) this.onError(new Error(`${this.cam.id}: ${msg}`));
   }
 
-  async emit(bitmap) {
+  async emit(bitmap, fromLive) {
     if (this.stopped || !bitmap) return;
-    try { await this.onFrame(bitmap); } catch (e) { this.warn(String(e.message || e)); }
+    try {
+      await this.onFrame(bitmap);
+      if (fromLive) { this.lastOk = performance.now(); this.failures = 0; }
+    } catch (e) { this.warn(String(e.message || e)); }
+  }
+
+  /** A live fetch failed: after 3 consecutive failures stop polling (the
+   *  badge flips to STALE) and project the static frame if we have one. */
+  liveFailed(what, e) {
+    this.warn(`${what}: ${e.message || e}`);
+    this.failures++;
+    if (this.failures >= 3) {
+      for (const t of this.timers) clearInterval(t);
+      this.timers = [];
+      this.fetchStatic();
+    }
   }
 
   async fetchStatic() {
@@ -97,8 +122,8 @@ export class LiveFeed {
 
   pollSnapshots(url, refreshS) {
     const tick = async () => {
-      try { await this.emit(await fetchBitmap(this.resolve(url))); }
-      catch (e) { this.warn(`snapshot: ${e.message || e}`); }
+      try { await this.emit(await fetchBitmap(this.resolve(url)), true); }
+      catch (e) { this.liveFailed('snapshot', e); }
     };
     tick();
     this.timers.push(setInterval(tick, Math.max(0.5, refreshS || 5) * 1000));
@@ -109,13 +134,13 @@ export class LiveFeed {
     this.img = img;
     img.crossOrigin = 'anonymous';
     img.decoding = 'async';
-    img.onerror = () => { this.warn('mjpeg stream error; using static frame'); this.fetchStatic(); };
+    img.onerror = () => { this.liveFailed('mjpeg stream', new Error('stream error')); this.fetchStatic(); };
     img.src = this.resolve(url);
     const periodMs = Math.max(0.2, refreshS || 1) * 1000;
     this.timers.push(setInterval(async () => {
       if (!img.complete || img.naturalWidth === 0) return;
-      try { await this.emit(await createImageBitmap(img)); }
-      catch (e) { this.warn(`mjpeg capture: ${e.message || e}`); }
+      try { await this.emit(await createImageBitmap(img), true); }
+      catch (e) { this.liveFailed('mjpeg capture', e); }
     }, periodMs));
   }
 
@@ -153,7 +178,7 @@ export class LiveFeed {
 
     const pump = async () => {
       if (this.stopped || video.readyState < 2) return;
-      try { await this.emit(await createImageBitmap(video)); }
+      try { await this.emit(await createImageBitmap(video), true); }
       catch (e) { this.warn(`hls frame: ${e.message || e}`); }
     };
     if (video.requestVideoFrameCallback) {
