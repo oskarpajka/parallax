@@ -248,6 +248,10 @@ def _detect_plates_haar_like(rgb: np.ndarray) -> list[dict]:
         x, y, cw, ch = cv2.boundingRect(cnt)
         if cw < 36 or ch < 10 or not 1.7 <= cw / max(ch, 1) <= 7.5:
             continue
+        # a plate is a small object in the view; reject region-sized blobs
+        # (textured walls/skies of strong vertical edges otherwise match)
+        if cw * ch > 0.20 * gray.size:
+            continue
         # edge masks are sparse by nature, so the extent bar is low; brightness + density
         # carry the precision weight instead
         if cv2.contourArea(cnt) / float(cw * ch) < 0.12:

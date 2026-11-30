@@ -2,11 +2,315 @@
 
 python -m parallax.pipeline --place place.json --out results/<slug> [--minutes 10] [--synthetic]
   place.json: {"name": ..., "cams": [{"id"|"name", "url", ...}]}
-Steps: grab -> sync -> background -> blur -> pose -> splat -> scene.json (viewer contract, see viewer/README.md)
+
+Steps: grab -> sync -> static background -> blur -> pose -> splat -> scene.json (viewer contract,
+see viewer/README.md), plus the frames and a copy of the viewer app so the output directory is a
+self-contained bundle: serve it and open viewer/index.html?scene=../scene.json.
+
+Privacy: every image written to disk (static background, splat training views, viewer frames)
+goes through the blur module first; nothing is identified or tracked.
 """
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import shutil
+import socketserver
+import threading
+import http.server
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from parallax.background import extract_background
+from parallax.blur import blur_sensitive
+from parallax.grabber import CameraSource, GrabError, detect_kind, grab_frames
+from parallax.pose import estimate_poses
+from parallax.projection import projector_uniforms
+from parallax.splat import train_splats
+from parallax.sync import align, estimate_clock_offsets
+from parallax.types import Frame
+
+__all__ = ["run", "main"]
+
+_LIVE_REFRESH_S = 5.0
+_JPEG_QUALITY = 92
+_MIN_CAMS = 2
 
 
 def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "auto",
         splat_backend: str = "auto", blur_backend: str = "auto", frames_per_cam: int = 30) -> str:
     """Run everything, return path to scene.json."""
-    raise NotImplementedError
+    if not isinstance(place, dict) or not place.get("cams"):
+        raise ValueError("place needs a non-empty 'cams' list")
+    minutes = max(float(minutes), 0.01)
+    frames_per_cam = max(1, int(frames_per_cam))
+    out = Path(out_dir)
+    frames_dir = out / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    sources = _sources(place)
+    frames_by_cam, groups = _grab_and_sync(sources, minutes, frames_per_cam)
+
+    # static background per camera (temporal mode over all frames)
+    backgrounds = {cid: extract_background([f.image for f in fs])
+                    for cid, fs in frames_by_cam.items()}
+    # privacy: blur before anything can reach disk or a training view
+    blurred = {cid: blur_sensitive(bg, backend=blur_backend)[0] for cid, bg in backgrounds.items()}
+    current = {cid: blur_sensitive(f.image, backend=blur_backend)[0]
+               for cid, f in _current_group(frames_by_cam, groups).items()}
+
+    poses = estimate_poses(blurred, backend=pose_backend)
+    if len(poses.poses) < _MIN_CAMS:
+        raise RuntimeError(f"pose estimation registered only {len(poses.poses)} camera(s); "
+                           f"need >= {_MIN_CAMS}")
+
+    iters = max(30, min(2000, int(minutes * 150)))
+    ply_path = out / "scene.ply"
+    train_splats({cid: blurred[cid] for cid in poses.poses}, poses.poses,
+                 poses.points, poses.colors, str(ply_path),
+                 iters=iters, backend=splat_backend)
+
+    scene = _scene_json(place.get("name") or "scene", sources, poses.poses, current, out)
+    scene_path = out / "scene.json"
+    scene_path.write_text(json.dumps(scene, indent=1))
+    _copy_viewer(out)
+    return str(scene_path)
+
+
+# ------------------------------------------------------------------------- steps
+
+def _sources(place: dict) -> list[CameraSource]:
+    out = []
+    for i, entry in enumerate(place["cams"]):
+        cam_id = str(entry.get("id") or entry.get("name") or f"cam{i}")
+        url = entry.get("url")
+        if not url:
+            raise ValueError(f"camera {cam_id!r} has no url")
+        out.append(CameraSource(cam_id, str(url), kind=entry.get("kind"),
+                                meta={"name": entry.get("name") or cam_id}))
+    if len(out) < _MIN_CAMS:
+        raise ValueError(f"need at least {_MIN_CAMS} cameras, got {len(out)}")
+    return out
+
+
+def _grab_and_sync(sources: list[CameraSource], minutes: float,
+                   frames_per_cam: int) -> tuple[dict[str, list[Frame]], list[dict[str, Frame]]]:
+    """Grab frames_per_cam frames per camera (cameras in parallel within the time budget),
+    correct clock offsets, and return (frames by cam, synced groups sorted by time)."""
+    budget = minutes * 60.0
+    interval = min(30.0, max(0.1, budget / frames_per_cam))
+    timeout = max(15.0, budget * 1.1)
+
+    got: dict[str, list[Frame]] = {}
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=min(8, len(sources))) as pool:
+        futures = {pool.submit(grab_frames, src, frames_per_cam, interval, timeout): src
+                   for src in sources}
+        for fut, src in futures.items():
+            frames = []
+            try:
+                frames = fut.result()
+            except GrabError as e:
+                frames = e.got_frames or []
+                errors.append(f"{src.cam_id}: {e}")
+            except Exception as e:  # one bad camera must not sink the run
+                errors.append(f"{src.cam_id}: {e}")
+            if len(frames) >= 2:
+                got[src.cam_id] = list(frames)
+            else:
+                errors.append(f"{src.cam_id}: only {len(frames)} frame(s)")
+    if len(got) < _MIN_CAMS:
+        raise RuntimeError("could not grab enough cameras: " + "; ".join(errors))
+    for e in errors:
+        print(f"warning: dropping camera {e}")
+
+    offsets = estimate_clock_offsets(got)
+    corrected = {cid: [replace(f, t=f.t - offsets.get(cid, 0.0)) for f in fs]
+                 for cid, fs in got.items()}
+    tolerance = max(0.5, _median_interval(corrected) / 2)
+    return corrected, align(corrected, tolerance_s=tolerance)
+
+
+def _median_interval(frames_by_cam: dict[str, list[Frame]]) -> float:
+    ts = sorted(f.t for fs in frames_by_cam.values() for f in fs)
+    gaps = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+    return float(np.median(gaps)) if gaps else 1.0
+
+
+def _current_group(frames_by_cam: dict[str, list[Frame]],
+                   groups: list[dict[str, Frame]]) -> dict[str, Frame]:
+    """Most recent simultaneous frame per camera; falls back to each camera's newest frame."""
+    current: dict[str, Frame] = dict(groups[-1]) if groups else {}
+    for cid, fs in frames_by_cam.items():
+        current.setdefault(cid, fs[-1])
+    return current
+
+
+def _scene_json(name: str, sources: list[CameraSource], poses, current: dict[str, np.ndarray],
+                out: Path) -> dict:
+    by_id = {s.cam_id: s for s in sources}
+    cams = []
+    for cam_id in poses:
+        if cam_id not in current:
+            continue
+        src = by_id.get(cam_id)
+        pose = poses[cam_id]
+        Image.fromarray(current[cam_id]).save(out / "frames" / f"{cam_id}.jpg",
+                                              "JPEG", quality=_JPEG_QUALITY)
+        kind = "none"
+        url = None
+        if src is not None:
+            kind = src.kind or detect_kind(src.url)
+            url = src.url
+        cams.append({
+            **pose.to_json(),
+            "name": (src.meta or {}).get("name", cam_id) if src is not None else cam_id,
+            "frame": f"frames/{cam_id}.jpg",
+            "live": {"type": kind, "url": url, "refresh_s": _LIVE_REFRESH_S},
+            "projector": projector_uniforms(pose),
+        })
+    if not cams:
+        raise RuntimeError("no camera ended up with both a pose and a frame")
+    return {"name": name, "splat": "scene.ply", "cameras": cams}
+
+
+def _copy_viewer(out: Path) -> None:
+    """Make the output a self-contained viewer bundle (skipped when the app is not around)."""
+    src = Path(__file__).resolve().parents[1] / "viewer"
+    dst = out / "viewer"
+    if not src.is_dir() or (dst / "index.html").exists():
+        return
+    shutil.copytree(src, dst)
+    redirect = out / "index.html"
+    if not redirect.exists():
+        redirect.write_text(
+            "<!DOCTYPE html><meta http-equiv=\"refresh\" "
+            "content=\"0;url=viewer/index.html?scene=../scene.json\">\n")
+
+
+# ------------------------------------------------------------------------ CLI
+
+def _synthetic_place() -> tuple[dict, socketserver.ThreadingTCPServer]:
+    """Offline demo scene: four snapshot webcams on a textured corner, served from localhost."""
+    w, h = 320, 240
+    fx = w / 2 / np.tan(np.radians(30))
+    K = np.array([[fx, 0, w / 2], [0, fx, h / 2], [0, 0, 1.0]])
+
+    def look_at(center, target, cam_id):
+        center, target = np.asarray(center, float), np.asarray(target, float)
+        f = target - center
+        f /= np.linalg.norm(f)
+        r = np.cross(f, [0, 1, 0.0])
+        r /= np.linalg.norm(r)
+        R = np.stack([r, np.cross(f, r), f])
+        return R, -R @ center
+
+    rng = np.random.default_rng()
+    cam_defs = {}
+    for i, a in enumerate(np.radians([15, 35, 55, 75])):
+        R, t = look_at([-1 + 5.5 * np.cos(a), 1.7 + 0.2 * i, -1 + 5.5 * np.sin(a)],
+                       [-1.2, 0.8, -1.2], f"cam{i}")
+        cam_defs[f"cam{i}"] = (R, t)
+
+    def texture(seed):
+        r = np.random.default_rng(seed)
+        tex = np.zeros((64, 64, 3))
+        for s in (4, 8, 16, 32):
+            tex += np.kron(r.random((s, s, 3)), np.ones((64 // s, 64 // s, 1))) * (64 / s ** 0.5)
+        return (tex / tex.max() * 255).astype(np.uint8)
+
+    tex = [texture(i) for i in range(3)]
+
+    def render(cid):
+        R, t = cam_defs[cid]
+        C = -R.T @ t
+        u, v = np.meshgrid(np.arange(w) + 0.5, np.arange(h) + 0.5)
+        pix = np.stack([u, v, np.ones_like(u)], -1).reshape(-1, 3)
+        d = (R.T @ (np.linalg.inv(K) @ pix.T)).T
+        img = np.full((h * w, 3), 140, np.uint8)
+        best = np.full(len(d), np.inf)
+        planes = [(0, 0.0, (0, 2), 0), (0, -3.0, (2, 1), 1), (2, -3.0, (0, 1), 2)]
+        for ax, val, (a1, a2), ti in planes:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                tt = (val - C[ax]) / d[:, ax]
+            P = C + tt[:, None] * d
+            ok = (tt > 0) & (tt < best) & (P[:, a1] >= -3) & (P[:, a1] <= 3) \
+                & (P[:, a2] >= -3) & (P[:, a2] <= 3)
+            if ax != 0:
+                ok &= (P[:, 0] >= 0) & (P[:, 0] <= 3)
+            iu = np.clip(((P[:, a1] + 3) / 6 * 64).astype(int), 0, 63)
+            iv = np.clip(((P[:, a2] + 3) / 6 * 64).astype(int), 0, 63)
+            img[ok] = tex[ti][iv[ok], iu[ok]]
+            best[ok] = tt[ok]
+        img = img.reshape(h, w, 3).copy()
+        for _ in range(3):  # movers
+            bw, bh = 40, 30
+            x, y = rng.integers(0, w - bw), rng.integers(0, h - bh)
+            img[y:y + bh, x:x + bw] = rng.integers(0, 255, 3)
+        return img
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            cid = self.path.strip("/").split(".")[0]
+            if cid not in cam_defs:
+                self.send_response(404)
+                self.end_headers()
+                return
+            b = io.BytesIO()
+            Image.fromarray(render(cid)).save(b, "JPEG", quality=95)
+            data = b.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    place = {"name": "synthetic corner", "cams": [{"id": cid, "url": f"{url}/{cid}.jpg"}
+                                                  for cid in cam_defs]}
+    return place, srv
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="parallax end-to-end pipeline")
+    p.add_argument("--place", help='place.json ({"name": ..., "cams": [{"id", "url"}]})')
+    p.add_argument("--out", required=True, help="output directory (results/<slug>)")
+    p.add_argument("--minutes", type=float, default=10, help="capture budget in minutes")
+    p.add_argument("--synthetic", action="store_true", help="offline demo scene, no --place needed")
+    p.add_argument("--frames-per-cam", type=int, default=30)
+    p.add_argument("--pose-backend", default="auto")
+    p.add_argument("--splat-backend", default="auto")
+    p.add_argument("--blur-backend", default="auto")
+    args = p.parse_args(argv)
+
+    srv = None
+    if args.synthetic:
+        place, srv = _synthetic_place()
+    elif args.place:
+        place = json.loads(Path(args.place).read_text())
+    else:
+        p.error("need --place or --synthetic")
+    try:
+        scene = run(place, args.out, minutes=args.minutes, pose_backend=args.pose_backend,
+                    splat_backend=args.splat_backend, blur_backend=args.blur_backend,
+                    frames_per_cam=args.frames_per_cam)
+    finally:
+        if srv is not None:
+            srv.shutdown()
+    print(scene)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
