@@ -36,10 +36,12 @@ __all__ = ["select_cameras", "probe_cameras", "liveness", "overlap_scores", "sel
 
 _MIN_LIVE_FRAMES = 2        # a camera needs at least this many probe frames to be judged
 _MOTION_THRESHOLD = 0.25    # mean abs pixel change below this (0..255) = frozen feed
+_MAX_STABLE_SHIFT = 8.0     # px: median global shift above this = moving mount (PTZ)
 _MIN_INLIERS = 15           # pairwise RANSAC inliers below this = no useful overlap
 _DUP_CORR = 0.985           # background correlation above this = same feed twice
-_MATCH_SIDE = 640            # backgrounds are matched at most this wide (speed)
+_MATCH_SIDE = 640           # backgrounds are matched at most this wide (speed)
 _MIN_CAMS = 2
+_KINDS = ("hls", "mjpeg", "snapshot", "youtube", "page")  # kinds grab_frames understands
 
 
 # --------------------------------------------------------------------------- dedupe
@@ -90,7 +92,7 @@ def probe_cameras(sources: list[CameraSource], frames: int = 5, interval_s: floa
 
 @dataclass
 class Liveness:
-    verdict: str                  # 'live' | 'dead' | 'partial' | 'frozen' | 'loop'
+    verdict: str                  # 'live' | 'dead' | 'partial' | 'frozen' | 'loop' | 'moving'
     detail: str = ""
     frames: int = 0
     motion: float = 0.0           # mean abs change between consecutive frames (0..255)
@@ -101,28 +103,46 @@ def _digest(img: np.ndarray) -> bytes:
     return hashlib.md5(np.ascontiguousarray(img).tobytes()).digest()
 
 
+def _shift(img_a: np.ndarray, img_b: np.ndarray) -> float:
+    """Estimated global translation between two frames (px), via phase correlation."""
+    a = cv2.cvtColor(img_a, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    b = cv2.cvtColor(img_b, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    if a.shape != b.shape or min(a.shape) < 32:
+        return 0.0
+    try:
+        (dx, dy), _ = cv2.phaseCorrelate(a, b)
+    except cv2.error:
+        return 0.0
+    return float(np.hypot(dx, dy))
+
+
 def liveness(frames: list[Frame]) -> Liveness:
     """Classify a camera's probe sequence. Live = frames actually change; frozen = the
     feed never changes (stale snapshot / placeholder); loop = an earlier frame repeats
-    after a gap (recorded loop); partial = too few frames to trust."""
+    after a gap of >= 2 distinct others (recorded loop; cache flap on slow-refresh feeds
+    repeats at gap 1-2 and stays live); moving = the whole view translates (PTZ / loose
+    mount); partial = too few frames to trust."""
     if not frames:
         return Liveness("dead", "no frames")
     if len(frames) < _MIN_LIVE_FRAMES:
         return Liveness("partial", f"only {len(frames)} frame(s)", len(frames))
 
     digests = [_digest(f.image) for f in frames]
+    distinct = len(set(digests))
     motion = 0.0
     for a, b in zip(frames, frames[1:]):
         d = np.abs(a.image.astype(np.float32) - b.image.astype(np.float32)).mean()
         motion = max(motion, float(d))
-    first = digests[0]
-    if all(d == first for d in digests) or motion < _MOTION_THRESHOLD:
+    if distinct == 1 or motion < _MOTION_THRESHOLD:
         return Liveness("frozen", "frames do not change (stale feed)", len(frames), motion)
-    for i in range(len(digests)):
-        for j in range(i + 2, len(digests)):  # skip adjacent: encoders can emit repeats
-            if digests[i] == digests[j]:
-                return Liveness("loop", f"frame {i} repeats at {j} (recorded loop)",
-                                len(frames), motion)
+    shifts = [_shift(a.image, b.image) for a, b in zip(frames, frames[1:])]
+    if shifts and float(np.median(shifts)) > _MAX_STABLE_SHIFT:
+        return Liveness("moving", f"view translates (median {np.median(shifts):.1f} px)",
+                        len(frames), motion)
+    if distinct >= 3 and any(digests[i] == digests[j]
+                             for i in range(len(digests)) for j in range(i + 3, len(digests))):
+        return Liveness("loop", "earlier frame repeats after a gap (recorded loop)",
+                        len(frames), motion)
     return Liveness("live", f"motion {motion:.2f}", len(frames), motion, motion)
 
 
@@ -259,8 +279,10 @@ def select_cameras(place: dict, max_cams: int = 8, probe_frames: int = 5,
         if not entry.get("url"):
             dropped.append(f"{cam_id}: no url")
             continue
-        sources.append(CameraSource(cam_id, str(entry["url"]), kind=entry.get("kind"),
-                                     meta={"name": entry.get("name") or cam_id}))
+        kind = entry.get("kind")
+        sources.append(CameraSource(cam_id, str(entry["url"]),
+                                    kind=kind if kind in _KINDS else None,
+                                    meta={"name": entry.get("name") or cam_id}))
 
     probed = probe_cameras(sources, probe_frames, probe_interval_s, probe_timeout_s)
     verdicts: dict[str, Liveness] = {cid: liveness(fs) for cid, fs in probed.items()}

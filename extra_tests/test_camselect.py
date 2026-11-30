@@ -111,8 +111,20 @@ def test_liveness_verdicts_direct():
     assert liveness([Frame("x", 0.0, a), Frame("x", 1.0, b)]).verdict == "live"
     loop = [Frame("x", float(i), m) for i, m in enumerate([a, b, c, a, b, c])]
     assert liveness(loop).verdict == "loop"
+    flap = [Frame("x", float(i), m) for i, m in enumerate([a, b, a, b, a, b])]
+    assert flap and liveness(flap).verdict == "live"  # CDN cache flap, not a loop
     assert liveness([Frame("x", 0.0, a)]).verdict == "partial"
     assert liveness([]).verdict == "dead"
+
+
+def test_liveness_flags_moving_mount():
+    from parallax.camselect import liveness
+    from parallax.types import Frame
+    rng = np.random.default_rng(3)
+    base = (rng.random((96, 96, 3)) * 255).astype(np.uint8)
+    frames = [Frame("ptz", float(i), np.roll(np.roll(base, 14 * i, axis=0), 9 * i, axis=1))
+              for i in range(5)]
+    assert liveness(frames).verdict == "moving"
 
 
 def test_pipeline_selection_end_to_end(server, tmp_path):
