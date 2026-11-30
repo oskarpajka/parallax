@@ -289,7 +289,7 @@ async def best_of(S, name, n, prompt_name, tests, start, out_branch, prio=5, max
     res = [{"branch": br, "path": str(p), "tests": s, "log": o} for (br, p), (s, o) in zip(paths, scores)]
     res.sort(key=lambda r: -r["tests"])
     top = [r for r in res if r["tests"] > 0][:4] or res[:2]
-    if len(top) > 1 and not S.stopping:
+    if len(top) > 1 and not S.stopping and os.environ.get("NO_REVIEW") != "1":
         listing = "\n".join(f"- {r['branch']} (worktree {r['path']}), tests passed fraction {r['tests']:.2f}" for r in top)
         rfuts = [S.submit(dict(id=f"r-{name}-{k}", cwd=str(ROOT), max_price=0.8, max_turns=50, time_limit=1200,
                                prompt=render("review.md", module=name, base=BASE, listing=listing, k=k,
@@ -314,18 +314,18 @@ async def best_of(S, name, n, prompt_name, tests, start, out_branch, prio=5, max
     return win
 
 
-N_OVERRIDE = {"projection": 4, "viewer": 4}
+N_OVERRIDE = {"projection": 2, "viewer": 2}
 
 
 async def build(S, modules, n):
-    wins = await asyncio.gather(*[best_of(S, m, N_OVERRIDE.get(m, n), "build.md", f"tests/test_{m}.py", BASE, f"candidate/{m}",
+    wins = await asyncio.gather(*[best_of(S, m, N_OVERRIDE.get(m, n), "build.md", f"tests/test_{m}.py", BASE, f"candidate/{m}", max_price=float(os.environ.get("BUILD_MAX", 2.5)),
                                           modal_cap=0.5 if m in MODAL_MODULES else 0.05) for m in modules])
     st = state_get().get("modules_done", {})
     st.update({m: round(w["tests"], 2) for m, w in zip(modules, wins)})
     state_set(modules_done=st)
 
 
-async def integrate(S, n=5):
+async def integrate(S, n=int(os.environ.get("INTEG_N", 5))):
     sh(["git", "branch", "-D", "integration-base"])
     path = worktree("integration-base", "integration-base", BASE)
     for m in MODULES:
@@ -333,7 +333,7 @@ async def integrate(S, n=5):
         if r.returncode:
             sh("git add -A && git commit -qm 'merge: take candidate on conflict' || true", cwd=path)
     win = await best_of(S, "integration", n, "integrate.md", "tests/", "integration-base", "integration",
-                        prio=2, max_price=4.0, modal_cap=1.0)
+                        prio=2, max_price=float(os.environ.get("INTEG_MAX", 4.0)), modal_cap=1.0)
     state_set(integration=round(win["tests"], 2))
 
 
@@ -346,7 +346,7 @@ async def final_run(S):
     cfg = RUN / f"place-{slug}.json"
     cfg.write_text(json.dumps(p, indent=1, default=str))
     path = worktree(f"result-{slug}", f"result/{slug}", "integration")
-    await S.submit(dict(id=f"final-{slug}", cwd=str(path), max_price=6.0, max_turns=200, time_limit=3600,
+    await S.submit(dict(id=f"final-{slug}", cwd=str(path), max_price=float(os.environ.get("FINAL_MAX", 6.0)), max_turns=200, time_limit=3600,
                         modal_cap=float(os.environ.get("FINAL_MODAL_CAP", 14)), final="1",
                         prompt=render("final.md", place=p["name"], cfg=cfg, slug=slug)), 1)
     sh("git add -A && git commit -qm 'final: leftover result files' || true", cwd=path)
