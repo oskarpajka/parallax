@@ -110,9 +110,16 @@ def _infer(images: dict[str, np.ndarray], model, device: str) -> PoseResult:
                                          enabled=use_amp):
         pred = model(tensor.unsqueeze(0))
 
-    extr = np.asarray(pred["extrinsics"][0].float().cpu(), np.float64)   # (S,4,4)
-    intr = np.asarray(pred["intrinsics"][0].float().cpu(), np.float64)    # (S,3,3)
-    pts = np.asarray(pred["points"][0].float().cpu(), np.float64)         # (S,N,3)
+    if "extrinsics" in pred:
+        extr_t, intr_t = pred["extrinsics"], pred["intrinsics"]
+    else:  # official VGGT API: decode the pose encoding (w2c 3x4 OpenCV, K in input pixels)
+        from vggt.utils.pose_enc import pose_encoding_to_extri_intri
+        extr_t, intr_t = pose_encoding_to_extri_intri(pred["pose_enc"].float(), tensor.shape[-2:])
+    extr = np.asarray(extr_t[0].float().cpu(), np.float64)
+    if extr.shape[-2:] == (3, 4):
+        extr = np.concatenate([extr, np.tile([[[0, 0, 0, 1.0]]], (extr.shape[0], 1, 1))], 1)
+    intr = np.asarray(intr_t[0].float().cpu(), np.float64)                # (S,3,3)
+    pts = np.asarray(pred["points" if "points" in pred else "world_points"][0].float().cpu(), np.float64)
     if extr.shape[0] != S:
         raise RuntimeError(f"VGGT returned {extr.shape[0]} poses for {S} images")
     ch, cw = canvas.shape[1:3]
@@ -208,7 +215,7 @@ def estimate_modal(images: dict[str, np.ndarray]) -> PoseResult:
         try:
             weights = pose_vggt._download_weights("/weights/" + pose_vggt.WEIGHTS_NAME)
             import modal as _modal  # persist the freshly downloaded weights
-            _modal.Volume.commit()
+            _modal.Volume.from_name("parallax-weights").commit()
             device = "cuda" if torch.cuda.is_available() else "cpu"
             model = pose_vggt._load_vggt(weights, device)
             return pose_vggt._infer(images, model, device)

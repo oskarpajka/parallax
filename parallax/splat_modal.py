@@ -20,7 +20,7 @@ def _gpu() -> str:
 def _image():
     import modal
     return (modal.Image.debian_slim(python_version="3.13")  # match the caller's interpreter
-            .pip_install("numpy", "torch")
+            .pip_install("scipy", "numpy", "torch")
             .add_local_python_source("parallax"))
 
 
@@ -31,15 +31,17 @@ def train(images: dict, poses: dict, points: np.ndarray, colors: np.ndarray,
 
     app = modal.App("parallax-splat", image=_image())
 
-    @app.function(serialized=True, gpu=_gpu(), timeout=600)
-    def _train(images, poses, points, colors, iters, max_gaussians):
+    @app.function(serialized=True, gpu=_gpu(), timeout=int(os.environ.get("SPLAT_TIMEOUT", 600)))
+    def _train(images, poses, points, colors, iters, max_gaussians, budget):
         from parallax.splat_gpu import train as train_gpu
-        g = train_gpu(images, poses, points, colors, iters=iters, max_gaussians=max_gaussians)
+        g = train_gpu(images, poses, points, colors, iters=iters, max_gaussians=max_gaussians,
+                      time_budget_s=budget, verbose=True)
         return {k: v for k, v in g.items() if k in ("xyz", "rgb", "opacity", "scales", "rots", "bg")}
 
     with app.run():
         return _train.remote(images, poses, np.asarray(points, np.float32),
-                             np.asarray(colors), int(iters), int(max_gaussians))
+                             np.asarray(colors), int(iters), int(max_gaussians),
+                             float(os.environ.get("SPLAT_TIMEOUT", 600)) * 0.8)
 
 
 def render(g: dict, pose, bg: np.ndarray) -> np.ndarray:

@@ -310,7 +310,11 @@ def train(images: dict, poses: dict, points: np.ndarray, colors: np.ndarray,
             p.requires_grad_(True)
         img, _ = rasterize(xyz, rgb, torch.sigmoid(logit_o), log_s.exp(), quat, view, bg)
         loss = (img - view["target"]).abs().mean()
-        grads = torch.autograd.grad(loss, [xyz, rgb, logit_o, log_s, quat])
+        if not loss.requires_grad:      # no gaussian visible in this view: nothing to learn
+            continue
+        plist = [xyz, rgb, logit_o, log_s, quat]
+        grads = [g if g is not None else torch.zeros_like(p) for g, p in
+                 zip(torch.autograd.grad(loss, plist, allow_unused=True), plist)]
         with torch.no_grad():
             grad_acc += grads[0].abs().sum(1)
             grad_cnt += 1
