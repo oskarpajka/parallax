@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import shutil
 import socketserver
 import threading
@@ -24,6 +25,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+import cv2
 from PIL import Image
 
 from parallax.background import extract_background
@@ -46,7 +48,8 @@ _MIN_CAMS = 2
 def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "auto",
         splat_backend: str = "auto", blur_backend: str = "auto", frames_per_cam: int = 30,
         resume: bool = False, grab_only: bool = False, max_cams: int | None = None,
-        probe_frames: int = 5, probe_interval_s: float = 6.0) -> str:
+        probe_frames: int = 5, probe_interval_s: float = 6.0,
+        max_gaussians: int | None = None, splat_scale: float | None = None) -> str:
     """Run everything, return path to scene.json (or the frame cache when grab_only).
 
     resume: when a frame cache from an earlier grab exists in out_dir, reuse it and skip
@@ -111,15 +114,74 @@ def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "aut
 
     iters = max(30, min(2000, int(minutes * 150)))
     ply_path = out / "scene.ply"
-    train_splats({cid: blurred[cid] for cid in poses.poses}, poses.poses,
-                 poses.points, poses.colors, str(ply_path),
-                 iters=iters, backend=splat_backend)
+    scale = splat_scale if splat_scale is not None else _default_splat_scale(splat_backend)
+    views, view_poses = _splat_views(blurred, poses.poses, scale)
+    print(f"splat: training on {len(views)} views at scale {scale:.2f} "
+          f"({next(iter(views.values())).shape[1]}px wide), "
+          f"max_gaussians={max_gaussians or _default_max_gaussians(splat_backend)}")
+    train_splats(views, view_poses, poses.points, poses.colors, str(ply_path),
+                 iters=iters, backend=splat_backend,
+                 max_gaussians=max_gaussians or _default_max_gaussians(splat_backend))
 
     scene = _scene_json(place.get("name") or "scene", sources, poses.poses, current, out)
     scene_path = out / "scene.json"
     scene_path.write_text(json.dumps(scene, indent=1))
     _copy_viewer(out)
     return str(scene_path)
+
+
+_SPLAT_CAPS = {"T4": 100_000, "L4": 200_000, "A10G": 200_000, "RTX8GB": 150_000}
+
+
+def _default_max_gaussians(splat_backend: str) -> int:
+    """Splat-count cap that fits the training GPU's memory. 300k gaussians OOM a 16 GB
+    T4 (and an 8 GB consumer RTX); scale down unless the caller overrides --max-gaussians."""
+    backend = (splat_backend or "auto").lower()
+    if backend in ("cpu", "numpy"):
+        return 300_000
+    gpu = (os.environ.get("PARALLAX_GPU") or "").strip().upper()
+    if backend == "modal" and gpu in _SPLAT_CAPS:
+        return _SPLAT_CAPS[gpu]
+    return 150_000  # local/auto: safe for an 8 GB RTX 3060 Ti
+
+
+def _default_splat_scale(splat_backend: str) -> float:
+    """Training-view downscale for splat training. The rasteriser's memory grows with
+    pixels-per-gaussian; full-resolution views OOM 16 GB T4s (and 8 GB consumer RTX)
+    once the trainer grows large gaussians. A100-class GPUs keep full resolution."""
+    backend = (splat_backend or "auto").lower()
+    if backend in ("cpu", "numpy"):
+        return 1.0
+    if backend == "modal":
+        return 0.5 if (os.environ.get("PARALLAX_GPU") or "").strip().upper() == "T4" else 1.0
+    if backend in ("local", "auto"):
+        try:
+            import torch
+            if torch.cuda.is_available():
+                return 0.5 if torch.cuda.get_device_properties(0).total_memory < 12e9 else 1.0
+        except Exception:
+            pass
+    return 1.0
+
+
+def _splat_views(images: dict[str, np.ndarray], poses, scale: float):
+    """Training views downscaled by `scale` with matching intrinsics (world geometry is
+    untouched; the trained gaussians stay valid at any resolution)."""
+    scale = min(1.0, max(0.1, float(scale)))
+    if scale >= 1.0:
+        return {cid: images[cid] for cid in poses}, dict(poses)
+    out_img, out_pose = {}, {}
+    for cid, pose in poses.items():
+        img = images[cid]
+        h, w = img.shape[:2]
+        nw, nh = max(14, round(w * scale)), max(14, round(h * scale))
+        s = nw / w
+        out_img[cid] = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
+        K = np.asarray(pose.K, float).copy()
+        K[0] *= s
+        K[1] *= s
+        out_pose[cid] = replace(pose, K=K, width=nw, height=nh)
+    return out_img, out_pose
 
 
 # ------------------------------------------------------------------------- steps
@@ -405,6 +467,10 @@ def main(argv: list[str] | None = None) -> int:
                         "mutually overlapping cameras (drops stale/looping/duplicate feeds)")
     p.add_argument("--probe-frames", type=int, default=5,
                    help="probe frames per camera used by --max-cams selection")
+    p.add_argument("--max-gaussians", type=int, default=None,
+                   help="splat count cap (default: fits the training GPU, e.g. 100k on T4)")
+    p.add_argument("--splat-scale", type=float, default=None,
+                   help="downscale splat training views (default: auto, 0.5 on <=16GB GPUs)")
     p.add_argument("--pose-backend", default="auto")
     p.add_argument("--splat-backend", default="auto")
     p.add_argument("--blur-backend", default="auto")
@@ -426,7 +492,8 @@ def main(argv: list[str] | None = None) -> int:
                     splat_backend=args.splat_backend, blur_backend=args.blur_backend,
                     frames_per_cam=args.frames_per_cam, resume=args.resume,
                     grab_only=args.grab_only, max_cams=args.max_cams,
-                    probe_frames=args.probe_frames)
+                    probe_frames=args.probe_frames, max_gaussians=args.max_gaussians,
+                    splat_scale=args.splat_scale)
     finally:
         if srv is not None:
             srv.shutdown()
