@@ -154,7 +154,7 @@ class Sched:
         cwd = Path(job.get("cwd") or jdir)
         cmd = ["vibe", "--prompt-file", str(jdir / "prompt.md"), "--model", "glm53", "--auto-approve", "--trust",
                "--output", "text", "--workdir", str(cwd), "--output-dir", str(jdir / "out"),
-               "--max-price", str(job["max_price"]), "--max-turns", str(job.get("max_turns", 120)),
+               "--max-price", str(job["max_price"]), "--thinking", job.get("thinking", "high"), "--max-turns", str(job.get("max_turns", 120)),
                "--time-limit", str(job.get("time_limit", 1800))]
         env = {k: v for k, v in os.environ.items() if not k.startswith("MODAL_TOKEN")}
         env.update(PATH=f"{HARNESS / 'bin'}:{env['PATH']}", PARALLAX_JOB_ID=jid,

@@ -1,13 +1,10 @@
 """Cluster working cameras within ~300 m, rank places, run 2 vision verifiers per top place,
 write run/places.md + run/places.json."""
-import base64, json, math, os, re, sys, concurrent.futures as cf
+import json, math, os, re, sys, concurrent.futures as cf
 from pathlib import Path
-import requests
 sys.path.insert(0, str(Path(__file__).parent))
 from common import RUN, record, totals, MISTRAL_HARD
 
-VISION_MODEL = "mistral-medium-latest"
-VPRICE = (0.4 * 1.2, 2.0 * 1.2)   # USD/M in,out (approx, padded)
 
 
 def hav(a, b):
@@ -66,32 +63,36 @@ def geo_overlap(g):
 
 
 def verify(place, k):
+    """Verifier agent: Vibe + DeepSeek (vision) looks at the frames and judges overlap."""
+    import subprocess, tempfile
     frames = [c for c in place["cams"] if c.get("frame")][:8]
     if len(frames) < 2 or totals()[0] > MISTRAL_HARD - 1:
         return None
-    content = [{"type": "text", "text": (
-        f"Verifier #{k}. These {len(frames)} webcam frames are claimed to show '{place['name']}' from "
-        "different public cameras. Ignore people (do not describe or identify anyone). For each image index say "
-        "which other indices show overlapping STATIC structure (same buildings/facades/landmarks) usable for "
-        "multi-view 3D reconstruction. Reply ONLY JSON: {\"same_place\":[indices that show the place],"
-        "\"overlap_pairs\":[[i,j],...],\"overlap_score\":0..1,\"note\":\"short\"}")}]
-    for i, c in enumerate(frames):
-        b = base64.b64encode(Path(c["frame"]).read_bytes()).decode()
-        content += [{"type": "text", "text": f"image {i}: {c.get('name','')}"},
-                    {"type": "image_url", "image_url": f"data:image/jpeg;base64,{b}"}]
+    d = Path(tempfile.mkdtemp(prefix="verify-", dir=RUN))
+    out = d / "verdict.json"
+    listing = "\n".join(f"image {i}: {c['frame']} ({c.get('name','')})" for i, c in enumerate(frames))
+    prompt = (f"Verifier #{k}. Open and look at each of these {len(frames)} webcam frames, claimed to show "
+              f"'{place['name']}' from different public cameras:\n{listing}\n"
+              "Ignore people (never describe or identify anyone). Decide which images show the place and which pairs "
+              "show overlapping STATIC structure (same buildings/facades/landmarks) usable for multi-view 3D "
+              f"reconstruction. Write ONLY this JSON to {out}: {{\"same_place\":[indices],\"overlap_pairs\":[[i,j],...],"
+              "\"overlap_score\":0..1,\"note\":\"short\"}. Then reply DONE.")
     try:
-        r = requests.post("https://api.mistral.ai/v1/chat/completions", timeout=180,
-                          headers={"Authorization": "Bearer " + os.environ["MISTRAL_API_KEY"]},
-                          json={"model": VISION_MODEL, "messages": [{"role": "user", "content": content}],
-                                "response_format": {"type": "json_object"}, "temperature": 0.2 + 0.3 * k})
-        j = r.json()
-        u = j.get("usage", {})
-        record("vision", f"verify-{norm(place['name'])}-{k}", VISION_MODEL,
-               (u.get("prompt_tokens", 0) * VPRICE[0] + u.get("completion_tokens", 0) * VPRICE[1]) / 1e6,
-               u.get("prompt_tokens", 0), 0, u.get("completion_tokens", 0))
-        return json.loads(j["choices"][0]["message"]["content"])
-    except Exception as e:
-        return {"error": str(e)[:200]}
+        subprocess.run(["vibe", "-p", prompt, "--model", "dsv", "--auto-approve", "--trust", "--output", "text",
+                        "--workdir", str(d), "--output-dir", str(d / "out"), "--max-turns", "30",
+                        "--max-price", "0.5", "--time-limit", "600"], capture_output=True, timeout=700)
+    except Exception:
+        pass
+    try:
+        e = json.loads((d / "out" / "export.json").read_text()); u = e.get("usage") or {}
+        record("vision", f"verify-{norm(place['name'])}-{k}", "deepseek-v4-1-flash", e.get("cost_usd") or 0,
+               u.get("input_tokens", 0), u.get("cached_input_tokens", 0), u.get("output_tokens", 0))
+    except Exception:
+        pass
+    try:
+        return json.loads(out.read_text())
+    except Exception as ex:
+        return {"error": str(ex)[:200]}
 
 
 def main(top=25):
