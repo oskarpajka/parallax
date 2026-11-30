@@ -123,6 +123,7 @@ class Sched:
                             self.q.clear()
                         break
                     heapq.heappop(self.q)
+                    self.running[job["id"]] = job          # reserve the slot synchronously
                     asyncio.create_task(self._run(job, fut))
             if time.time() - last_pace > 60:
                 last_pace = time.time(); self.pace()
@@ -133,7 +134,10 @@ class Sched:
         frac = min(1.0, (time.time() - self.t0) / max(1, (self.deadline - self.t0) * 0.92))
         ideal = MISTRAL_TARGET * frac
         old = self.conc
-        if time.time() - self.last_rl > 180:
+        avail = int(open("/proc/meminfo").read().split("MemAvailable:")[1].split()[0]) / 1e6  # GB
+        if avail < 2.5:
+            self.conc = max(4, min(self.conc, len(self.running)) - 3)
+        elif time.time() - self.last_rl > 180 and avail > 4:
             if spent < ideal * 0.9:
                 self.conc = min(self.maxc, self.conc + 2)
             elif spent > ideal * 1.15:
@@ -175,13 +179,20 @@ class Sched:
         if exp.exists():
             e = json.loads(exp.read_text())
             cost, usage, err = e.get("cost_usd"), e.get("usage") or {}, str(e.get("error") or "")
-        if cost is None:
-            cost = job["max_price"] * 0.5     # unknown: charge half of cap, conservatively
+        if cost is None:   # price from tokens; no usage means the agent never ran -> no spend
+            ti, tc, to = usage.get("input_tokens", 0), usage.get("cached_input_tokens", 0), usage.get("output_tokens", 0)
+            cost = ((ti - tc) * 1.4 + tc * 0.14 + to * 4.4) / 1e6
         record("mistral", jid, "zai-glm-5-3", cost * EUR_PER_USD, usage.get("input_tokens", 0),
                usage.get("cached_input_tokens", 0), usage.get("output_tokens", 0))
         self.running.pop(jid, None)
         tail = (jdir / "agent.log").read_text(errors="ignore")[-3000:] + err
-        if re.search(r"\b429\b|rate.?limit|too many requests|capacity", tail, re.I):
+        if "did not start" in tail and attempt < 4:
+            self.conc = max(4, self.conc - 2)
+            log(f"vibe failed to start for {jid}: concurrency -> {self.conc}, retrying")
+            await asyncio.sleep(30 + random.random() * 30)
+            self.running[jid] = job
+            return await self._run(job, fut, attempt + 1)
+        if re.search(r"\b429\b|rate.?limit|too many requests", tail, re.I):
             self.last_rl = time.time()
             self.conc = max(2, int(self.conc * 0.75))
             log(f"rate limit on {jid}: concurrency -> {self.conc}")
