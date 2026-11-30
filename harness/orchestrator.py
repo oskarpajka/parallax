@@ -80,6 +80,7 @@ class Sched:
         self.conc, self.maxc, self.deadline, self.t0 = conc, maxc, deadline, time.time()
         self.q, self.seq, self.running, self.procs = [], itertools.count(), {}, {}
         self.last_rl, self.done, self.failed, self.stopping = 0.0, 0, 0, False
+        self.spent0 = totals()[0]
 
     def submit(self, job, prio=5):
         fut = asyncio.get_running_loop().create_future()
@@ -132,7 +133,7 @@ class Sched:
     def pace(self):
         spent = totals()[0]
         frac = min(1.0, (time.time() - self.t0) / max(1, (self.deadline - self.t0) * 0.92))
-        ideal = MISTRAL_TARGET * frac
+        ideal = self.spent0 + (MISTRAL_TARGET - self.spent0) * frac
         old = self.conc
         avail = int(open("/proc/meminfo").read().split("MemAvailable:")[1].split()[0]) / 1e6  # GB
         if avail < 2.5:
