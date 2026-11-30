@@ -7,13 +7,20 @@ sys.path.insert(0, str(Path(__file__).parent))
 from common import RUN
 
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130 Safari/537.36"}
-_face = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-_plate = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_russian_plate_number.xml")
+import threading
+_tl = threading.local()
+
+
+def _cascades():
+    if not hasattr(_tl, "c"):
+        _tl.c = [cv2.CascadeClassifier(cv2.data.haarcascades + n) for n in
+                 ("haarcascade_frontalface_default.xml", "haarcascade_russian_plate_number.xml")]
+    return _tl.c
 
 
 def privacy_blur(img):
     g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    for c in (_face, _plate):
+    for c in _cascades():
         for (x, y, w, h) in c.detectMultiScale(g, 1.1, 3, minSize=(8, 8)):
             roi = img[y:y + h, x:x + w]
             img[y:y + h, x:x + w] = cv2.GaussianBlur(roi, (0, 0), max(w, h) / 3 + 1)
