@@ -181,6 +181,7 @@ _MODAL_GPU = {"T4": "T4", "L4": "L4", "A10G": "A10G", "A100": "A100-40GB", "A100
 def _modal_image():
     import modal
     return (modal.Image.debian_slim(python_version="3.11")
+            .apt_install("git")  # vggt installs from its GitHub repo
             .pip_install("torch", "torchvision", "numpy", "scipy", "opencv-python-headless",
                          "einops", "timm", "matplotlib", "hydra-core")
             .run_commands("pip install git+https://github.com/facebookresearch/vggt "
