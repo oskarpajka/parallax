@@ -234,7 +234,7 @@ def worktree(name, branch, start):
     if path.exists():
         sh(["git", "worktree", "remove", "--force", str(path)])
     sh(["git", "branch", "-D", branch])
-    sh(["git", "worktree", "add", "-b", branch, str(path), start], check=True)
+    sh(["git", "worktree", "prune"]); sh(["git", "worktree", "add", "-B", branch, str(path), start], check=True)
     return path
 
 
