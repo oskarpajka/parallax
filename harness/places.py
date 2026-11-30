@@ -33,7 +33,7 @@ def dedupe(g):
     kept, hs = [], []
     for c in g:
         h = dhash(c["frame"]) if c.get("frame") else None
-        if h is not None and any((h != k).sum() < 20 for k in hs):
+        if h is not None and any((h != k).sum() < 48 for k in hs):
             continue
         kept.append(c); hs.append(h) if h is not None else None
     return kept
