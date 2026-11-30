@@ -40,7 +40,7 @@ export class LiveFeed {
     this.cam = cam;
     this.onFrame = onFrame;
     this.onError = onError;
-    const base = new URL('x/', sceneUrl);  // scene.json's directory
+    const base = new URL('./', sceneUrl);  // scene.json's directory
     this.resolve = (p) => new URL(p, base).href;
     this.timers = [];
     this.stopped = false;

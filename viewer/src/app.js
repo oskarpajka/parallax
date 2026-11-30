@@ -76,24 +76,39 @@ export class App {
     const { center, radius } = data.bounds;
     this.sceneCenter = new THREE.Vector3(...center);
 
-    // frame the scene: look from an elevated three-quarter angle
-    const dir = new THREE.Vector3(1, 0.55, 1).normalize();
-    const dist = (radius / Math.tan(THREE.MathUtils.degToRad(FOV_DEG) / 2)) * 1.12;
-    this.camera.position.copy(this.sceneCenter).addScaledVector(dir, Math.max(dist, 1e-3));
+    // y is up for synthetic scenes; for gauge-free real reconstructions pick
+    // the thinnest bounds axis as up so orbiting feels natural either way
+    const ext = [0, 1, 2].map((i) => data.bounds.max[i] - data.bounds.min[i]);
+    const upAxis = ext[1] <= ext[0] && ext[1] <= ext[2] ? 1 : (ext[0] < ext[2] ? 0 : 2);
+    this.camera.up.set(upAxis === 0 ? 1 : 0, upAxis === 1 ? 1 : 0, upAxis === 2 ? 1 : 0);
+
+    // frame the scene: stand at the first webcam's viewpoint (from its K/R/t)
+    // and pull back just enough for the robust splat bbox to fit the view
+    const fitDist = (radius / Math.tan(THREE.MathUtils.degToRad(FOV_DEG) / 2)) * 1.12;
+    const first = this.cameras.find((c) => c.hasPose && c.center);
+    if (first) {
+      const pos = new THREE.Vector3(first.center[0], first.center[1], first.center[2]);
+      const dir = this.sceneCenter.clone().sub(pos);
+      const d = dir.length();
+      if (d > 1e-9) {
+        dir.divideScalar(d);
+        this.camera.position.copy(pos).addScaledVector(dir, Math.max(0, fitDist - d));
+      } else {
+        this.camera.position.copy(this.sceneCenter).addScaledVector(new THREE.Vector3(1, 0.55, 1).normalize(),
+          Math.max(fitDist, 1e-3));
+      }
+    } else {
+      const dir = new THREE.Vector3(1, 0.55, 1).normalize();
+      this.camera.position.copy(this.sceneCenter).addScaledVector(dir, Math.max(fitDist, 1e-3));
+    }
     this.controls.target.copy(this.sceneCenter);
+    this.controls.update();
+
     this.camera.near = Math.max(radius / 500, 0.005);
     this.camera.far = Math.max(radius * 60, 100);
     this.camera.updateProjectionMatrix();
     this.controls.minDistance = this.camera.near * 20;
     this.controls.maxDistance = radius * 20 + 1;
-
-    // y is up for synthetic scenes; for gauge-free real reconstructions pick
-    // the thinnest bounds axis as up so orbiting feels natural either way
-    const ext = [0, 1, 2].map((i) => data.bounds.max[i] - data.bounds.min[i]);
-    const upAxis = ext[1] <= ext[0] && ext[1] <= ext[2] ? 1 : (ext[0] < ext[2] ? 0 : 2);
-    if (upAxis !== 1) {
-      this.camera.up.set(upAxis === 0 ? 1 : 0, upAxis === 1 ? 1 : 0, upAxis === 2 ? 1 : 0);
-    }
 
     this.camDist = this.cameras.map((c) => medianDistance(data.centers, c.center));
     this.backend.setSplats(data);
@@ -160,6 +175,8 @@ export class App {
       row.append(toggle);
       list.append(row);
     });
+    // webcams' projected frames are ON by default
+    this.cameras.forEach((_, i) => this.setActive(i, true));
     this.updateStats();
   }
 

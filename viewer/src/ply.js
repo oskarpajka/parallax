@@ -121,15 +121,10 @@ export function parseSplatPly(buffer) {
   const centers = new Float32Array(3 * n);
   const cov = new Float32Array(6 * n);
   const colors = new Uint8Array(4 * n);
-  const min = [Infinity, Infinity, Infinity];
-  const max = [-Infinity, -Infinity, -Infinity];
 
   for (let i = 0; i < n; i++) {
     const x = get('x', i), y = get('y', i), z = get('z', i);
     centers[3 * i] = x; centers[3 * i + 1] = y; centers[3 * i + 2] = z;
-    if (x < min[0]) min[0] = x; if (x > max[0]) max[0] = x;
-    if (y < min[1]) min[1] = y; if (y > max[1]) max[1] = y;
-    if (z < min[2]) min[2] = z; if (z > max[2]) max[2] = z;
 
     // color from SH degree-0 term + sigmoid opacity
     colors[4 * i] = Math.max(0, Math.min(255, Math.round((0.5 + SH_C0 * get('f_dc_0', i)) * 255)));
@@ -158,13 +153,29 @@ export function parseSplatPly(buffer) {
     cov[6 * i + 5] = m20 * m20 + m21 * m21 + m22 * m22;
   }
 
-  const center = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+  // Robust bounds: 1st/99th percentile per axis, so a few stray gaussians far
+  // outside the scene cannot blow up the initial framing; the radius is the
+  // farthest sampled splat inside the percentile box (half-diagonal fallback).
+  const stride = Math.max(1, (n / 65536) | 0);
+  const axes = [[], [], []];
+  for (let i = 0; i < n; i += stride) {
+    axes[0].push(centers[3 * i]); axes[1].push(centers[3 * i + 1]); axes[2].push(centers[3 * i + 2]);
+  }
+  const pct = (sorted, p) =>
+    sorted.length ? sorted[Math.min(sorted.length - 1, Math.max(0, Math.round(p * (sorted.length - 1))))] : 0;
+  for (const a of axes) a.sort((x, y) => x - y);
+  const pmin = [pct(axes[0], 0.01), pct(axes[1], 0.01), pct(axes[2], 0.01)];
+  const pmax = [pct(axes[0], 0.99), pct(axes[1], 0.99), pct(axes[2], 0.99)];
+  const center = [(pmin[0] + pmax[0]) / 2, (pmin[1] + pmax[1]) / 2, (pmin[2] + pmax[2]) / 2];
   let radius = 0;
-  for (let i = 0; i < n; i += Math.max(1, (n / 4096) | 0)) {
-    const dx = centers[3 * i] - center[0], dy = centers[3 * i + 1] - center[1], dz = centers[3 * i + 2] - center[2];
-    const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+  for (let i = 0; i < n; i += stride) {
+    const x = centers[3 * i], y = centers[3 * i + 1], z = centers[3 * i + 2];
+    if (x < pmin[0] || x > pmax[0] || y < pmin[1] || y > pmax[1] || z < pmin[2] || z > pmax[2]) continue;
+    const d = Math.hypot(x - center[0], y - center[1], z - center[2]);
     if (d > radius) radius = d;
   }
-  if (!isFinite(radius)) radius = 1;
-  return { count: n, centers, cov, colors, bounds: { min, max, center, radius } };
+  const halfDiag = 0.5 * Math.hypot(pmax[0] - pmin[0], pmax[1] - pmin[1], pmax[2] - pmin[2]);
+  if (!isFinite(radius) || radius <= 0) radius = halfDiag || 1;
+  radius = Math.max(radius, halfDiag * 0.5);
+  return { count: n, centers, cov, colors, bounds: { min: pmin, max: pmax, center, radius } };
 }

@@ -121,7 +121,9 @@ void main() {
   for (int i = 0; i < uProjCount; i++) {
     vec4 clip = uProjView[i] * vec4(vWorld, 1.0);
     if (clip.w <= 0.0) continue;                  // zero matrix = inactive slot
-    vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+    // NDC y is up, but texture v grows down the frame rows: flip v so the
+    // top of the webcam image lands at the top of its projected frustum
+    vec2 uv = vec2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) continue;
     vec4 f = texture(uProjTex, vec3(uv * uProjScale[i], float(i)));
     col = mix(col, f.rgb, uProjStrength * f.a);   // projective texturing
@@ -227,11 +229,16 @@ export class WebGL2Backend {
     }
     const identity = new Uint32Array(nTex);
     for (let i = 0; i < nTex; i++) identity[i] = i;
+    // pad the color array to the padded texture size (tw*th can exceed count);
+    // a short view makes texImage2D fail and leaves splats sampling an
+    // incomplete (opaque black) texture
+    const col = new Uint8Array(nTex * 4);
+    col.set(colors.subarray(0, Math.min(colors.length, nTex * 4)));
 
     this.posTex = dataTexture(gl, tw, th, gl.RGBA32F, gl.RGBA, gl.FLOAT, pos);
     this.covATex = dataTexture(gl, tw, th, gl.RGB32F, gl.RGB, gl.FLOAT, covA);
     this.covBTex = dataTexture(gl, tw, th, gl.RGB32F, gl.RGB, gl.FLOAT, covB);
-    this.colTex = dataTexture(gl, tw, th, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, colors);
+    this.colTex = dataTexture(gl, tw, th, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, col);
     this.orderTex = dataTexture(gl, tw, th, gl.R32UI, gl.RED_INTEGER, gl.UNSIGNED_INT, identity);
 
     this.orderPad = new Uint32Array(nTex);
