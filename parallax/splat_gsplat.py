@@ -195,7 +195,7 @@ def train(images: dict, poses: dict, points: np.ndarray, colors: np.ndarray,
         samples = []
         for view in views:
             img, alphas, _ = render_view(view, sh_degree)
-            m = alphas < 0.5
+            m = alphas[..., 0] < 0.5
             if bool(m.any()):
                 samples.append(view["target"][m])
         if samples:
