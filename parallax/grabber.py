@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 from dataclasses import replace
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import cv2
 import numpy as np
@@ -293,18 +293,36 @@ def _resolve_youtube(src: CameraSource) -> CameraSource:
 
 # --------------------------------------------------------------------------- grabbers
 
+def _bust_cache(url: str) -> str:
+    """Add a per-request cache-bust param so CDNs/proxies cannot keep serving a stale snapshot."""
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query) if k not in ("t", "_")]
+    query.append(("_", str(int(time.time() * 1000))))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
 def _grab_snapshot(src: CameraSource, n: int, interval_s: float, deadline: float) -> list[Frame]:
-    """Poll a refreshing snapshot URL; 4xx fail fast, anything else retries until the deadline."""
+    """Poll a refreshing snapshot URL; 4xx fail fast, anything else retries until the deadline.
+    Identical responses twice in a row switch to cache-busted requests: a stale proxy entry
+    must not masquerade as a frozen camera or poison staleness checks."""
     out: list[Frame] = []
     clock = _Clock()
     next_at = time.monotonic()
     last_err: Exception | None = None
+    url, stale, last_content = src.url, 0, b""
     while len(out) < n:
         _sleep_until(next_at, deadline)
         _check_deadline(deadline, f"snapshot {src.cam_id}: got {len(out)}/{n} frames; last error: {last_err!r}")
         try:
-            r = requests.get(src.url, headers=_HEADERS, timeout=_HTTP_TIMEOUT)
+            r = requests.get(url, headers=_HEADERS, timeout=_HTTP_TIMEOUT)
             r.raise_for_status()
+            if out and r.content == last_content:
+                stale += 1
+                if stale >= 2:
+                    url = _bust_cache(src.url)
+            else:
+                stale = 0
+            last_content = r.content
             out.append(Frame(src.cam_id, clock.stamp(), _decode_image(r.content)))
             next_at = max(next_at, time.monotonic()) + interval_s
             last_err = None
