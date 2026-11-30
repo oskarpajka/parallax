@@ -43,8 +43,15 @@ _MIN_CAMS = 2
 
 
 def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "auto",
-        splat_backend: str = "auto", blur_backend: str = "auto", frames_per_cam: int = 30) -> str:
-    """Run everything, return path to scene.json."""
+        splat_backend: str = "auto", blur_backend: str = "auto", frames_per_cam: int = 30,
+        resume: bool = False, grab_only: bool = False) -> str:
+    """Run everything, return path to scene.json (or the frame cache when grab_only).
+
+    resume: when a frame cache from an earlier grab exists in out_dir, reuse it and skip
+    grabbing entirely; the cached frames are already blurred, so nothing private is ever
+    stored or re-exposed.
+    grab_only: stop after grabbing + blurring + caching the frames.
+    """
     if not isinstance(place, dict) or not place.get("cams"):
         raise ValueError("place needs a non-empty 'cams' list")
     minutes = max(float(minutes), 0.01)
@@ -54,15 +61,28 @@ def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "aut
     frames_dir.mkdir(parents=True, exist_ok=True)
 
     sources = _sources(place)
-    frames_by_cam, groups = _grab_and_sync(sources, minutes, frames_per_cam)
+    cache_dir = out / "cache"
+    if resume and (cache_dir / "cache.json").exists():
+        frames_by_cam = _load_cache(cache_dir)
+        groups = _align_frames(frames_by_cam)
+    else:
+        frames_by_cam, groups = _grab_and_sync(sources, minutes, frames_per_cam)
+        # privacy: every frame is blurred before anything can reach disk or a training view
+        frames_by_cam = {cid: [replace(f, image=blur_sensitive(f.image, backend=blur_backend)[0])
+                               for f in fs]
+                         for cid, fs in frames_by_cam.items()}
+        _save_cache(cache_dir, frames_by_cam)
+        if grab_only:
+            return str(cache_dir / "cache.json")
 
     # static background per camera (temporal mode over all frames)
     backgrounds = {cid: extract_background([f.image for f in fs])
                     for cid, fs in frames_by_cam.items()}
-    # privacy: blur before anything can reach disk or a training view
+    # second blur pass on the composites (inputs are already blurred: cheap, belt and braces)
     blurred = {cid: blur_sensitive(bg, backend=blur_backend)[0] for cid, bg in backgrounds.items()}
-    current = {cid: blur_sensitive(f.image, backend=blur_backend)[0]
-               for cid, f in _current_group(frames_by_cam, groups).items()}
+    for cid, bg in blurred.items():  # blurred static background per camera, part of the result
+        Image.fromarray(bg).save(frames_dir / f"{cid}_bg.jpg", "JPEG", quality=_JPEG_QUALITY)
+    current = {cid: f.image for cid, f in _current_group(frames_by_cam, groups).items()}
 
     poses = estimate_poses(blurred, backend=pose_backend)
     if len(poses.poses) < _MIN_CAMS:
@@ -84,6 +104,9 @@ def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "aut
 
 # ------------------------------------------------------------------------- steps
 
+_KINDS = ("hls", "mjpeg", "snapshot", "youtube", "page")
+
+
 def _sources(place: dict) -> list[CameraSource]:
     out = []
     for i, entry in enumerate(place["cams"]):
@@ -91,7 +114,8 @@ def _sources(place: dict) -> list[CameraSource]:
         url = entry.get("url")
         if not url:
             raise ValueError(f"camera {cam_id!r} has no url")
-        out.append(CameraSource(cam_id, str(url), kind=entry.get("kind"),
+        kind = entry.get("kind")
+        out.append(CameraSource(cam_id, str(url), kind=kind if kind in _KINDS else None,
                                 meta={"name": entry.get("name") or cam_id}))
     if len(out) < _MIN_CAMS:
         raise ValueError(f"need at least {_MIN_CAMS} cameras, got {len(out)}")
@@ -108,7 +132,7 @@ def _grab_and_sync(sources: list[CameraSource], minutes: float,
 
     got: dict[str, list[Frame]] = {}
     errors: list[str] = []
-    with ThreadPoolExecutor(max_workers=min(8, len(sources))) as pool:
+    with ThreadPoolExecutor(max_workers=min(16, len(sources))) as pool:  # I/O-bound polling
         futures = {pool.submit(grab_frames, src, frames_per_cam, interval, timeout): src
                    for src in sources}
         for fut, src in futures.items():
@@ -132,14 +156,56 @@ def _grab_and_sync(sources: list[CameraSource], minutes: float,
     offsets = estimate_clock_offsets(got)
     corrected = {cid: [replace(f, t=f.t - offsets.get(cid, 0.0)) for f in fs]
                  for cid, fs in got.items()}
-    tolerance = max(0.5, _median_interval(corrected) / 2)
-    return corrected, align(corrected, tolerance_s=tolerance)
+    return corrected, _align_frames(corrected)
+
+
+def _align_frames(frames_by_cam: dict[str, list[Frame]]) -> list[dict[str, Frame]]:
+    tolerance = max(0.5, _median_interval(frames_by_cam) / 2)
+    return align(frames_by_cam, tolerance_s=tolerance)
 
 
 def _median_interval(frames_by_cam: dict[str, list[Frame]]) -> float:
     ts = sorted(f.t for fs in frames_by_cam.values() for f in fs)
     gaps = [b - a for a, b in zip(ts, ts[1:]) if b > a]
     return float(np.median(gaps)) if gaps else 1.0
+
+
+# --------------------------------------------------------------------- frame cache
+
+def _save_cache(cache_dir: Path, frames_by_cam: dict[str, list[Frame]]) -> None:
+    """Persist the blurred frames (JPEG) with their timestamps so later stages can resume
+    without re-grabbing. Frames are blurred by the caller first: nothing unblurred is
+    ever written to disk."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    manifest: dict = {"cams": {}}
+    for cid, fs in frames_by_cam.items():
+        entries = []
+        cdir = cache_dir / cid
+        cdir.mkdir(exist_ok=True)
+        for i, f in enumerate(fs):
+            name = f"{i:04d}.jpg"
+            Image.fromarray(f.image).save(cdir / name, "JPEG", quality=_JPEG_QUALITY)
+            entries.append({"f": name, "t": float(f.t)})
+        manifest["cams"][cid] = {"w": int(fs[0].image.shape[1]), "h": int(fs[0].image.shape[0]),
+                                "frames": entries}
+    tmp = cache_dir / "cache.json.tmp"
+    tmp.write_text(json.dumps(manifest))
+    tmp.replace(cache_dir / "cache.json")
+
+
+def _load_cache(cache_dir: Path) -> dict[str, list[Frame]]:
+    """Reload a frame cache written by _save_cache (blurred frames, corrected timestamps)."""
+    manifest = json.loads((cache_dir / "cache.json").read_text())
+    out: dict[str, list[Frame]] = {}
+    for cid, c in manifest.get("cams", {}).items():
+        frames = [Frame(cid, float(e["t"]), np.asarray(Image.open(cache_dir / cid / e["f"])
+                                                       .convert("RGB")))
+                  for e in c.get("frames", [])]
+        if len(frames) >= 2:
+            out[cid] = frames
+    if len(out) < _MIN_CAMS:
+        raise RuntimeError(f"frame cache holds only {len(out)} usable camera(s)")
+    return out
 
 
 def _current_group(frames_by_cam: dict[str, list[Frame]],
@@ -292,6 +358,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pose-backend", default="auto")
     p.add_argument("--splat-backend", default="auto")
     p.add_argument("--blur-backend", default="auto")
+    p.add_argument("--resume", action="store_true",
+                   help="reuse the blurred frame cache in --out instead of grabbing")
+    p.add_argument("--grab-only", action="store_true",
+                   help="stop after grabbing + blurring + caching frames")
     args = p.parse_args(argv)
 
     srv = None
@@ -304,7 +374,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         scene = run(place, args.out, minutes=args.minutes, pose_backend=args.pose_backend,
                     splat_backend=args.splat_backend, blur_backend=args.blur_backend,
-                    frames_per_cam=args.frames_per_cam)
+                    frames_per_cam=args.frames_per_cam, resume=args.resume,
+                    grab_only=args.grab_only)
     finally:
         if srv is not None:
             srv.shutdown()

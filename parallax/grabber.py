@@ -226,9 +226,22 @@ def resolve(source: CameraSource) -> CameraSource:
     return src
 
 
+_IMAGE_MAGIC = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM")
+
+
+def _looks_like_image(data: bytes) -> bool:
+    if any(data.startswith(m) for m in _IMAGE_MAGIC):
+        return True
+    return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
 def _resolve_page(src: CameraSource) -> CameraSource:
     r = requests.get(src.url, headers=_HEADERS, timeout=_HTTP_TIMEOUT)
     r.raise_for_status()
+    ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if ctype.startswith("image/") or (not ctype and _looks_like_image(r.content[:16])):
+        # snapshot endpoints without an image extension (e.g. .../image)
+        return _clone(src, kind="snapshot", url=r.url, meta={**src.meta, "page": src.url})
     html = r.text
     for kind, rx in _PAGE_CANDIDATES:
         for cand in rx.findall(html):

@@ -1,0 +1,98 @@
+{
+ "name": "Times Square",
+ "city": "New York, NY",
+ "lat": 40.7583268,
+ "lon": -73.98628448571428,
+ "cams": [
+  {
+   "id": "7e8f6bd53f21",
+   "name": "NYC DOT - Broadway @ 46 St Quad North",
+   "url": "https://webcams.nyctmc.org/api/cameras/f3d82b25-6b10-44c7-ae89-30df075a7ac8/image",
+   "page_url": "https://webcams.nyctmc.org/?cam=f3d82b25-6b10-44c7-ae89-30df075a7ac8",
+   "source": "NYC DOT Traffic Management Center (webcams.nyctmc.org)",
+   "resolution": "352x240",
+   "terms_note": "Official NYC DOT traffic camera published at webcams.nyctmc.org; public government feed, snapshot refreshes every few seconds; informational use"
+  },
+  {
+   "id": "d457343034c5",
+   "name": "NYC DOT - Broadway @ 46 St Quad South",
+   "url": "https://webcams.nyctmc.org/api/cameras/1927b469-e2dc-4943-a70c-e6e52fd4c48c/image",
+   "page_url": "https://webcams.nyctmc.org/?cam=1927b469-e2dc-4943-a70c-e6e52fd4c48c",
+   "source": "NYC DOT Traffic Management Center (webcams.nyctmc.org)",
+   "resolution": "352x240",
+   "terms_note": "Official NYC DOT traffic camera published at webcams.nyctmc.org; public government feed, snapshot refreshes every few seconds; informational use"
+  },
+  {
+   "id": "78eeb73a113b",
+   "name": "NYC DOT - Broadway @ 46 St Quad East",
+   "url": "https://webcams.nyctmc.org/api/cameras/dbbf45f6-7d87-46fa-825f-454a7e2bbcad/image",
+   "page_url": "https://webcams.nyctmc.org/?cam=dbbf45f6-7d87-46fa-825f-454a7e2bbcad",
+   "source": "NYC DOT Traffic Management Center (webcams.nyctmc.org)",
+   "resolution": "352x240",
+   "terms_note": "Official NYC DOT traffic camera published at webcams.nyctmc.org; public government feed, snapshot refreshes every few seconds; informational use"
+  },
+  {
+   "id": "cb59eb5daacc",
+   "name": "NYC DOT - Broadway @ 46 St Quad West",
+   "url": "https://webcams.nyctmc.org/api/cameras/8cd15417-5b79-4065-9165-4b6ff0ff3f53/image",
+   "page_url": "https://webcams.nyctmc.org/?cam=8cd15417-5b79-4065-9165-4b6ff0ff3f53",
+   "source": "NYC DOT Traffic Management Center (webcams.nyctmc.org)",
+   "resolution": "352x240",
+   "terms_note": "Official NYC DOT traffic camera published at webcams.nyctmc.org; public government feed, snapshot refreshes every few seconds; informational use"
+  },
+  {
+   "id": "40049ddf9138",
+   "name": "NYC DOT - Broadway @ 45 St",
+   "url": "https://webcams.nyctmc.org/api/cameras/053e8995-f8cb-4d02-a659-70ac7c7da5db/image",
+   "page_url": "https://webcams.nyctmc.org/?cam=053e8995-f8cb-4d02-a659-70ac7c7da5db",
+   "source": "NYC DOT Traffic Management Center (webcams.nyctmc.org)",
+   "resolution": "352x240",
+   "terms_note": "Official NYC DOT traffic camera published at webcams.nyctmc.org; public government feed, snapshot refreshes every few seconds; informational use"
+  },
+  {
+   "id": "d4bd1cb00039",
+   "name": "NYC DOT - Broadway @ 43 St",
+   "url": "https://webcams.nyctmc.org/api/cameras/d8122408-7092-41ba-a9db-ef8847edeaef/image",
+   "page_url": "https://webcams.nyctmc.org/?cam=d8122408-7092-41ba-a9db-ef8847edeaef",
+   "source": "NYC DOT Traffic Management Center (webcams.nyctmc.org)",
+   "resolution": "352x240",
+   "terms_note": "Official NYC DOT traffic camera published at webcams.nyctmc.org; public government feed, snapshot refreshes every few seconds; informational use"
+  },
+  {
+   "id": "e9bf7005ac26",
+   "name": "SkylineWebcams - Times Square",
+   "url": "https://cdn.skylinewebcams.com/live538.jpg",
+   "page_url": "https://www.skylinewebcams.com/en/webcam/united-states/new-york/new-york/times-square.html",
+   "source": "SkylineWebcams (skylinewebcams.com)",
+   "resolution": null,
+   "terms_note": "SkylineWebcams public live cam; snapshot refreshes every few seconds; content (c) SkylineWebcams; commercial reuse requires permission; camera position estimated from page description (SkylineWebcams does not publish exact coordinates)"
+  },
+  {
+   "id": "5a9e663b3c37",
+   "name": "SkylineWebcams - Times Square, Broadway Billboards",
+   "url": "https://cdn.skylinewebcams.com/live846.jpg",
+   "page_url": "https://www.skylinewebcams.com/en/webcam/united-states/new-york/new-york/new-york-city.html",
+   "source": "SkylineWebcams (skylinewebcams.com)",
+   "resolution": null,
+   "terms_note": "SkylineWebcams public live cam; snapshot refreshes every few seconds; content (c) SkylineWebcams; commercial reuse requires permission; camera position estimated from page description (SkylineWebcams does not publish exact coordinates)"
+  },
+  {
+   "id": "f4da14ef634c",
+   "name": "SkylineWebcams - NYC 46th Street",
+   "url": "https://cdn.skylinewebcams.com/live942.jpg",
+   "page_url": "https://www.skylinewebcams.com/en/webcam/united-states/new-york/new-york/nyc-46th-street.html",
+   "source": "SkylineWebcams (skylinewebcams.com)",
+   "resolution": null,
+   "terms_note": "SkylineWebcams public live cam; snapshot refreshes every few seconds; content (c) SkylineWebcams; commercial reuse requires permission; camera position estimated from page description (SkylineWebcams does not publish exact coordinates)"
+  },
+  {
+   "id": "73318eabd12f",
+   "name": "NYC DOT cam - Broadway @ W 46 St (main)",
+   "url": "https://webcams.nyctmc.org/api/cameras/76faba94-f9e5-42d7-981e-0cbbbfd4bc21/image?t=1730000000000",
+   "page_url": "https://webcams.nyctmc.org/map?cameras=76faba94-f9e5-42d7-981e-0cbbbfd4bc21",
+   "source": "NYC DOT Traffic Management Center - Real Time Traffic Information (webcams.nyctmc.org)",
+   "resolution": "352x240",
+   "terms_note": "Official NYC DOT public traffic-camera feed (RTTI). Free public viewing; NYC.gov Terms of Use apply. Bulk/API/subscriber access requires NYC DOT agreement (see webcams.nyctmc.org 'Subscribers'). Snapshot refreshes about every 2 seconds; use for informational/parallax purposes only, do not identify or track people."
+  }
+ ]
+}

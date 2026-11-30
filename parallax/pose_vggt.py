@@ -24,7 +24,9 @@ import numpy as np
 from parallax.types import CameraPose, PoseResult
 
 WEIGHTS_NAME = "VGGT-1B.pt"
-WEIGHTS_URL = "https://huggingface.co/facebookresearch/VGGT-1B/resolve/main/VGGT-1B.pt"
+# facebookresearch/VGGT-1B is gated (401 without a token); facebook/VGGT-1B hosts the same
+# checkpoint (file model.pt) openly.
+WEIGHTS_URL = "https://huggingface.co/facebook/VGGT-1B/resolve/main/model.pt"
 MAX_SIDE = 518          # VGGT input canvas cap (multiples of the 14px DINOv2 patch)
 MAX_POINTS = 30000      # cap on the returned world point cloud
 MAX_DIST_PERCENTILE = 97.0   # drop the far tail (sky/void junk) per camera
@@ -180,8 +182,9 @@ _MODAL_GPU = {"T4": "T4", "L4": "L4", "A10G": "A10G", "A100": "A100-40GB", "A100
 
 def _modal_image():
     import modal
-    return (modal.Image.debian_slim(python_version="3.11")
-            .apt_install("git")  # vggt installs from its GitHub repo
+    py = f"{sys.version_info.major}.{sys.version_info.minor}"  # match the caller's interpreter
+    return (modal.Image.debian_slim(python_version=py)
+            .apt_install("git", "libgl1", "libglib2.0-0")  # vggt's pip pull needs libGL for cv2
             .pip_install("torch", "torchvision", "numpy", "scipy", "opencv-python-headless",
                          "einops", "timm", "matplotlib", "hydra-core")
             .run_commands("pip install git+https://github.com/facebookresearch/vggt "
@@ -211,8 +214,12 @@ def estimate_modal(images: dict[str, np.ndarray]) -> PoseResult:
             return pose_vggt._infer(images, model, device)
         except Exception as e:  # VGGT unusable on this job: classic SfM on the same machine
             print(f"vggt unavailable ({e!r}); falling back to classic SfM", flush=True)
-            from parallax.pose_sfm import estimate_sfm
-            return estimate_sfm(images)
+            try:
+                from parallax.pose_sfm import estimate_sfm
+                return estimate_sfm(images)
+            except Exception as e2:
+                raise RuntimeError(f"VGGT failed ({e!r}); the classic-SfM fallback failed "
+                                   f"too ({e2!r})") from e2
 
     with app.run():
         return _vggt_run.remote(images)
