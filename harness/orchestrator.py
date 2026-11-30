@@ -405,6 +405,40 @@ async def modal_watch(S):
         await asyncio.sleep(300)
 
 
+ROUND2 = {
+    "splat": "parallax/splat*.py: replace/upgrade the trainer with the gsplat library (CUDA locally when "
+             "torch.cuda.is_available(), Modal otherwise; keep the hand-written trainer as CPU fallback). Densify/prune, "
+             "SH degree 1-3, 300k-500k gaussians within 8 GB VRAM, 7k-15k iters, report PSNR on a held-out view. "
+             "Validate on tests/synth via `pmodal -- python -m pytest -q -m modal tests/test_splat.py` (PSNR>18).",
+    "viewer": "viewer/: start from the first webcam's viewpoint (its K/R/t) with correct FOV, sensible orbit target "
+              "from a robust (percentile) splat bbox, sane frustum sizes scaled to the scene; WebGPU path tuned for "
+              "RTX (GPU sort, 1M splats @60fps), WebGL2 fallback; nicer UI (camera thumbnails, live/stale badge).",
+    "cams": "parallax/pipeline.py + parallax/grabber.py + harness-independent camera selection: pick the subset "
+            "of a place's public cameras that maximises overlapping static views (feature matching between blurred "
+            "backgrounds), drop stale/looping/recorded feeds (check the image changes over time), more frames per cam "
+            "for cleaner backgrounds; robust pose (VGGT on Modal with fallback). Use run/place-times-square.json.",
+}
+
+
+async def round2(S, n):
+    start = "result/times-square"
+    wins = await asyncio.gather(*[best_of(S, f"r2-{k}", n, "round2.md", "tests/", start, f"r2/{k}", prio=3,
+                                          max_price=float(os.environ.get("R2_MAX", 3.5)), modal_cap=0.6, focus=f)
+                                  for k, f in ROUND2.items()])
+    path = worktree("r2-merged", "r2/merged", start)
+    for k in ROUND2:
+        if sh(["git", "merge", "--no-edit", f"r2/{k}"], cwd=path).returncode:
+            sh("git merge --abort", cwd=path); log(f"round2: r2/{k} conflicts, skipped")
+    state_set(round2={k: round(w["tests"], 2) for k, w in zip(ROUND2, wins)})
+    await S.submit(dict(id="final2", cwd=str(path), max_price=float(os.environ.get("FINAL_MAX", 6)), max_turns=200,
+                        time_limit=3600, modal_cap=float(os.environ.get("FINAL_MODAL_CAP", 10)), final="1",
+                        prompt=render("final.md", place="Times Square", cfg=RUN / "place-times-square.json",
+                                      slug="times-square") + "\nThis is a RE-RUN with improved modules: overwrite "
+                                      "results/times-square with a much sharper result; compare PSNR with the old one."), 1)
+    sh("git add -A && git commit -qm 'final2: leftover result files' || true", cwd=path)
+    log("round2 done")
+
+
 async def main(a):
     RUN.mkdir(parents=True, exist_ok=True)
     (RUN / ".modal_env").write_text("".join(f"{k}={os.environ[k]}\n" for k in ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
@@ -415,7 +449,9 @@ async def main(a):
               mode="test" if a.test else "full")
     loop_task = asyncio.create_task(S.loop())
     asyncio.create_task(modal_watch(S))
-    if a.test:
+    if a.round2:
+        await round2(S, a.n)
+    elif a.test:
         await asyncio.gather(discovery(S, [(CITIES[0], SOURCES[0]), (CITIES[1], SOURCES[3])], tag="t"),
                              build(S, ["background"], 2))
         await rank_places()
@@ -441,6 +477,7 @@ if __name__ == "__main__":
     ap.add_argument("--n", type=int, default=8)
     ap.add_argument("--hours", type=float, default=2.0)
     ap.add_argument("--test", action="store_true")
+    ap.add_argument("--round2", action="store_true")
     a = ap.parse_args()
     a.max = min(a.max, 40)
     asyncio.run(main(a))
