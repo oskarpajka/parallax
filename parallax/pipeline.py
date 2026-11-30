@@ -28,6 +28,7 @@ from PIL import Image
 
 from parallax.background import extract_background
 from parallax.blur import blur_sensitive
+from parallax.camselect import select_cameras
 from parallax.grabber import CameraSource, GrabError, detect_kind, grab_frames
 from parallax.pose import estimate_poses
 from parallax.projection import projector_uniforms
@@ -44,13 +45,17 @@ _MIN_CAMS = 2
 
 def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "auto",
         splat_backend: str = "auto", blur_backend: str = "auto", frames_per_cam: int = 30,
-        resume: bool = False, grab_only: bool = False) -> str:
+        resume: bool = False, grab_only: bool = False, max_cams: int | None = None,
+        probe_frames: int = 5, probe_interval_s: float = 6.0) -> str:
     """Run everything, return path to scene.json (or the frame cache when grab_only).
 
     resume: when a frame cache from an earlier grab exists in out_dir, reuse it and skip
     grabbing entirely; the cached frames are already blurred, so nothing private is ever
     stored or re-exposed.
     grab_only: stop after grabbing + blurring + caching the frames.
+    max_cams: when set, first probe every camera and keep only the live, mutually
+    overlapping subset (stale/looping/dead feeds and duplicates are dropped) before the
+    full grab; the selection report is written to out_dir/selection.json.
     """
     if not isinstance(place, dict) or not place.get("cams"):
         raise ValueError("place needs a non-empty 'cams' list")
@@ -59,6 +64,21 @@ def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "aut
     out = Path(out_dir)
     frames_dir = out / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
+
+    selection_report = None
+    if max_cams is not None and not resume:
+        max_cams = max(int(max_cams), _MIN_CAMS)
+        sel = select_cameras(place, max_cams=max_cams, probe_frames=probe_frames,
+                             probe_interval_s=probe_interval_s, blur_backend=blur_backend)
+        place = {**place, "cams": sel.cams}
+        selection_report = sel.report
+        print(f"selection: kept {len(sel.cams)} of {sel.report['n_input']} cameras: "
+              f"{sel.report['selected']}")
+        for d in sel.report["dropped"]:
+            print(f"selection: dropped {d}")
+    if selection_report is not None:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "selection.json").write_text(json.dumps(selection_report, indent=1))
 
     sources = _sources(place)
     cache_dir = out / "cache"
@@ -84,7 +104,7 @@ def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "aut
         Image.fromarray(bg).save(frames_dir / f"{cid}_bg.jpg", "JPEG", quality=_JPEG_QUALITY)
     current = {cid: f.image for cid, f in _current_group(frames_by_cam, groups).items()}
 
-    poses = estimate_poses(blurred, backend=pose_backend)
+    poses = _estimate_poses_robust(blurred, pose_backend)
     if len(poses.poses) < _MIN_CAMS:
         raise RuntimeError(f"pose estimation registered only {len(poses.poses)} camera(s); "
                            f"need >= {_MIN_CAMS}")
@@ -103,6 +123,30 @@ def run(place: dict, out_dir: str, minutes: float = 10, pose_backend: str = "aut
 
 
 # ------------------------------------------------------------------------- steps
+
+def _estimate_poses_robust(images: dict[str, np.ndarray], backend: str):
+    """Robust pose: try the requested backend (auto = VGGT on the local GPU, else Modal),
+    then fall back to the classic CPU SfM chain. Backend failures and thin registrations
+    (less than half of the cameras) both trigger the fallback; whichever result
+    registers more cameras wins."""
+    chain: list[str] = []
+    for b in (backend, "cpu"):
+        if b not in chain:
+            chain.append(b)
+    results = []
+    for b in chain:
+        try:
+            res = estimate_poses(images, backend=b)
+        except Exception as e:
+            print(f"warning: pose backend {b!r} failed: {e}")
+            continue
+        results.append((len(res.poses), b, res))
+        if len(res.poses) >= max(_MIN_CAMS, (len(images) + 1) // 2):
+            return res
+    if results:
+        return max(results, key=lambda r: r[0])[2]
+    raise RuntimeError("pose estimation failed on every backend")
+
 
 _KINDS = ("hls", "mjpeg", "snapshot", "youtube", "page")
 
@@ -354,7 +398,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True, help="output directory (results/<slug>)")
     p.add_argument("--minutes", type=float, default=10, help="capture budget in minutes")
     p.add_argument("--synthetic", action="store_true", help="offline demo scene, no --place needed")
-    p.add_argument("--frames-per-cam", type=int, default=30)
+    p.add_argument("--frames-per-cam", type=int, default=60,
+                   help="frames captured per camera (more = cleaner static backgrounds)")
+    p.add_argument("--max-cams", type=int, default=None,
+                   help="probe every camera first and keep only this many live, "
+                        "mutually overlapping cameras (drops stale/looping/duplicate feeds)")
+    p.add_argument("--probe-frames", type=int, default=5,
+                   help="probe frames per camera used by --max-cams selection")
     p.add_argument("--pose-backend", default="auto")
     p.add_argument("--splat-backend", default="auto")
     p.add_argument("--blur-backend", default="auto")
@@ -375,7 +425,8 @@ def main(argv: list[str] | None = None) -> int:
         scene = run(place, args.out, minutes=args.minutes, pose_backend=args.pose_backend,
                     splat_backend=args.splat_backend, blur_backend=args.blur_backend,
                     frames_per_cam=args.frames_per_cam, resume=args.resume,
-                    grab_only=args.grab_only)
+                    grab_only=args.grab_only, max_cams=args.max_cams,
+                    probe_frames=args.probe_frames)
     finally:
         if srv is not None:
             srv.shutdown()
