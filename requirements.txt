@@ -11,3 +11,4 @@ pytest-timeout
 plyfile
 modal[api-proxy-support]
 playwright
+imageio-ffmpeg
