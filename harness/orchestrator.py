@@ -226,7 +226,7 @@ async def discovery(S, pairs, tag="d", prio=4):
         if out.exists():
             continue
         futs.append(S.submit(dict(id=jid, prompt=render("discovery.md", city=city, source=src, out=out),
-                                  max_price=0.7, max_turns=60, time_limit=1200), prio))
+                                  max_price=0.5, max_turns=60, time_limit=1200), prio))
     await asyncio.gather(*futs)
 
 
@@ -407,7 +407,7 @@ async def main(a):
         await rank_places()
     else:
         async def p1():
-            await discovery(S, [(c, s) for c in CITIES for s in SOURCES])
+            await discovery(S, [(c, s) for c in CITIES[:20] for s in (SOURCES[0], SOURCES[1], SOURCES[3], SOURCES[5])])
             await rank_places()
         async def p2():
             await build(S, MODULES, a.n)

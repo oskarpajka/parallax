@@ -8,8 +8,8 @@ SPEND = RUN / "spend.csv"
 STOP = ROOT / "STOP"
 WT = Path(os.environ.get("PARALLAX_WT", ROOT.parent / "wt"))
 
-MISTRAL_TARGET = float(os.environ.get("MISTRAL_TARGET", 188))
-MISTRAL_HARD = float(os.environ.get("MISTRAL_HARD", 189))
+MISTRAL_TARGET = float(os.environ.get("MISTRAL_TARGET", 93))
+MISTRAL_HARD = float(os.environ.get("MISTRAL_HARD", 94))
 # GLM 5.3 list price is USD per 1M tokens (1.4 in / 0.14 cached / 4.4 out). We count USD 1:1 as EUR
 # (conservative: never undercounts). Set EUR_PER_USD<1 if your credit is billed with conversion.
 EUR_PER_USD = float(os.environ.get("EUR_PER_USD", 1.0))
