@@ -10,13 +10,13 @@
  *   premultiplied-over blended back to front, depth-tested only against the
  *   frustum line geometry (splats never write depth).
  * - Active camera frames go into a 2D texture array (one layer per camera
- *   slot, max 8) and are blended into splat colors in the fragment shader
+ *   slot) and are blended into splat colors in the fragment shader
  *   (projective texturing): uv = (projectorMVP * worldPos).xy/w * .5 + .5.
- * - Camera slots are stable: slot i == camera index i (mod MAX), so toggling
- *   cameras never re-uploads other layers.
+ * - Camera slots are dense: assigned on activation, freed on deactivation,
+ *   so scenes with many cameras do not alias two cameras onto one layer.
  */
 
-export const MAX_PROJECTORS = 8;
+import { MAX_PROJECTORS } from '../constants.js';
 
 const SPLAT_VERT = /* glsl */`#version 300 es
 precision highp float;
@@ -174,8 +174,10 @@ function program(gl, vs, fs) {
 export class WebGL2Backend {
   constructor(canvas) {
     this.name = 'webgl2';
+    this.gpuSort = false;
     this.canvas = canvas;
     this.frameCache = new Array(MAX_PROJECTORS).fill(null);
+    this.frameGen = new Uint32Array(MAX_PROJECTORS);
     this.frameSize = null;      // [w, h] of the texture array
     this.lineCount = 0;
   }
@@ -292,9 +294,27 @@ export class WebGL2Backend {
   /** Store the current frame of camera slot (0..MAX_PROJECTORS-1). */
   uploadFrame(slot, bitmap) {
     if (slot < 0 || slot >= MAX_PROJECTORS) return;
+    this.frameGen[slot]++;
     this.frameCache[slot] = bitmap;
     this.projectorTex(bitmap.width, bitmap.height);
     this.writeLayer(slot);
+  }
+
+  /** Blank a released slot's layer (stale frames must not leak into the next
+   *  camera that takes the slot). Generation-tagged to never overwrite a
+   *  newer frame. */
+  async clearFrame(slot) {
+    if (slot < 0 || slot >= MAX_PROJECTORS) return;
+    const gen = ++this.frameGen[slot];
+    this.frameCache[slot] = null;
+    if (!this.frameSize) return;
+    try {
+      const bm = await createImageBitmap(new ImageData(this.frameSize[0], this.frameSize[1]));
+      if (this.frameGen[slot] !== gen) return;   // a newer frame won the race
+      this.frameCache[slot] = bm;
+      this.writeLayer(slot);
+      this.frameCache[slot] = null;
+    } catch { /* best effort */ }
   }
 
   /** New back-to-front order from the sort worker. */

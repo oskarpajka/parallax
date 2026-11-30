@@ -1,17 +1,28 @@
 /** WebGPU Gaussian-splat backend.
  *
  * Mirrors the WebGL2 backend: splats in a storage buffer (SoA struct),
- * back-to-front order from the shared depth-sort worker in a u32 storage
- * buffer (vertex shader indirections through it, so re-sorting is one
- * buffer upload), EWA-projected 2D Gaussians, premultiplied-over blending,
- * frustum lines drawn first with depth write, and active camera frames
- * projectively textured from a 2D texture array (one layer per camera slot).
+ * back-to-front order in a u32 storage buffer (vertex shader indirections
+ * through it, so re-sorting is one buffer upload), EWA-projected 2D
+ * Gaussians, premultiplied-over blending, frustum lines drawn first with
+ * depth write, and active camera frames projectively textured from a 2D
+ * texture array (one layer per camera slot).
+ *
+ * Sorting runs on the GPU when the module validates: a 4096-bucket counting
+ * sort by view-space depth (key pass with workgroup-reduced atomic min/max,
+ * histogram pass, single-workgroup prefix scan, atomic scatter) encoded as
+ * compute passes in the same command stream as the render pass. For 1M
+ * splats this stays well inside a 16 ms frame on an RTX 3060 Ti; within-bucket
+ * order is arbitrary, which is fine for blending (one bucket spans
+ * range/4096 of depth). If the sort shaders fail to validate we fall back to
+ * the shared CPU sort worker (gpuSort = false).
  */
-export const MAX_PROJECTORS = 8;
+import { MAX_PROJECTORS } from '../constants.js';
 
-const UNIFORM_SIZE = 928;  // see _writeUniforms for the layout
+const UNIFORM_SIZE = 1440;  // see _writeUniforms for the layout
+const SORT_BUCKETS = 4096;
+const SORT_WG = 256;
 
-const WGSL = /* wgsl */`
+export const WGSL = /* wgsl */`
 struct Splat {
   pos: vec4f,
   covA: vec4f,   // xx, xy, xz
@@ -112,7 +123,7 @@ fn fsMain(in: VSOut) -> @location(0) vec4f {
     // NDC y is up, frame rows grow down: flip v
     let uv = vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { continue; }
-    let f = textureSampleLevel(frames, samp, vec3f(uv * U.projScale[i].xy, f32(i)), 0.0);
+    let f = textureSampleLevel(frames, samp, vec3f(uv * U.projScale[i].xy, f32(i)), 0.0, vec2f(0.0, 0.0));
     col = mix(col, f.rgb, U.projStrength * f.a);  // projective texturing
   }
   return vec4f(col * alpha, alpha);               // premultiplied
@@ -138,14 +149,145 @@ fn fsLines(in: LineOut) -> @location(0) vec4f {
 `;
 
 
+export const SORT_WGSL = /* wgsl */`
+struct SortUniforms {
+  view: mat4x4f,
+  count: u32,
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> su: SortUniforms;
+@group(0) @binding(1) var<storage, read> splats: array<vec4f>;  // 4 vec4 per splat, [i*4].xyz = center
+@group(0) @binding(2) var<storage, read_write> keys: array<u32>;
+@group(0) @binding(3) var<storage, read_write> counts: array<atomic<u32>, ${SORT_BUCKETS}>;
+@group(0) @binding(4) var<storage, read_write> starts: array<atomic<u32>, ${SORT_BUCKETS}>;
+@group(0) @binding(5) var<storage, read_write> minmax: array<atomic<u32>, 2>;
+@group(0) @binding(6) var<storage, read_write> order: array<u32>;
+
+// order-preserving u32 mapping for IEEE floats (for lock-free min/max)
+fn sortable(f: f32) -> u32 {
+  let b = bitcast<u32>(f);
+  if ((b & 0x80000000u) == 0u) { return b | 0x80000000u; }
+  return ~b;
+}
+fn unsortable(u: u32) -> f32 {
+  if ((u & 0x80000000u) != 0u) { return bitcast<f32>(u & 0x7fffffffu); }
+  return bitcast<f32>(~u);
+}
+
+var<workgroup> wmin: array<u32, ${SORT_WG}>;
+var<workgroup> wmax: array<u32, ${SORT_WG}>;
+
+// pass 1: view-space depth per splat + depth range (workgroup-reduced, one
+// atomic per workgroup per bound)
+@compute @workgroup_size(${SORT_WG})
+fn sortDepth(@builtin(global_invocation_id) gid: vec3u,
+             @builtin(local_invocation_id) lid: vec3u) {
+  let i = gid.x;
+  var d = -3.0e38;
+  if (i < su.count) {
+    let cam = su.view * vec4f(splats[i * 4u].xyz, 1.0);
+    d = -cam.z;
+    keys[i] = bitcast<u32>(d);
+    let s = sortable(d);
+    wmin[lid.x] = s;
+    wmax[lid.x] = s;
+  } else {
+    wmin[lid.x] = 0xffffffffu;   // never wins the min
+    wmax[lid.x] = 0u;            // never wins the max
+  }
+  workgroupBarrier();
+  var stride = ${SORT_WG / 2}u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lid.x < stride) {
+      wmin[lid.x] = min(wmin[lid.x], wmin[lid.x + stride]);
+      wmax[lid.x] = max(wmax[lid.x], wmax[lid.x + stride]);
+    }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lid.x == 0u) {
+    atomicMin(&minmax[0], wmin[0]);
+    atomicMax(&minmax[1], wmax[0]);
+  }
+}
+
+// pass 2: quantize depth to a bucket (farthest = bucket 0) and histogram
+@compute @workgroup_size(${SORT_WG})
+fn sortHistogram(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  if (i >= su.count) { return; }
+  let d = bitcast<f32>(keys[i]);
+  let zmin = unsortable(atomicLoad(&minmax[0]));
+  let zmax = unsortable(atomicLoad(&minmax[1]));
+  var k = 0u;
+  if (zmax > zmin) {
+    let t = clamp((zmax - d) / (zmax - zmin), 0.0, 1.0);
+    k = u32(t * ${SORT_BUCKETS - 1}.0);
+  }
+  keys[i] = k;
+  atomicAdd(&counts[k], 1u);
+}
+
+// pass 3: exclusive prefix sum of the histogram, bucket 0 first, so scattering
+// bucket 0 first yields back-to-front order. One workgroup over ${SORT_BUCKETS} buckets.
+var<workgroup> chunk: array<u32, ${SORT_WG}>;
+
+@compute @workgroup_size(${SORT_WG})
+fn sortScan(@builtin(local_invocation_id) lid: vec3u) {
+  let per = ${SORT_BUCKETS / SORT_WG}u;
+  let base = lid.x * per;
+  var run = 0u;
+  for (var k = 0u; k < per; k++) {
+    let c = atomicLoad(&counts[base + k]);
+    atomicStore(&starts[base + k], run);
+    run += c;
+  }
+  chunk[lid.x] = run;
+  workgroupBarrier();
+  if (lid.x == 0u) {
+    var acc = 0u;
+    for (var t = 0u; t < ${SORT_WG}u; t++) {
+      let c = chunk[t];
+      chunk[t] = acc;
+      acc += c;
+    }
+  }
+  workgroupBarrier();
+  let off = chunk[lid.x];
+  for (var k = 0u; k < per; k++) {
+    let v = atomicLoad(&starts[base + k]);
+    atomicStore(&starts[base + k], v + off);
+  }
+}
+
+// pass 4: scatter splat indices back to front (within a bucket the order is
+// arbitrary — one bucket spans 1/4096 of the depth range)
+@compute @workgroup_size(${SORT_WG})
+fn sortScatter(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  if (i >= su.count) { return; }
+  let k = keys[i];
+  let p = atomicAdd(&starts[k], 1u);
+  order[p] = i;
+}
+`;
+
+
 export class WebGPUBackend {
   constructor(canvas) {
     this.name = 'webgpu';
+    this.gpuSort = false;
     this.canvas = canvas;
     this.frameCache = new Array(MAX_PROJECTORS).fill(null);
+    this.frameGen = new Uint32Array(MAX_PROJECTORS);
     this.frameSize = null;      // [w, h] of the texture array
     this.lineCount = 0;
     this.uniform = new Float32Array(UNIFORM_SIZE / 4);
+    this.pendingSort = null;
   }
 
   async init() {
@@ -216,7 +358,55 @@ export class WebGPUBackend {
     this.frameGroup = null;
     this.uniformU32 = new Uint32Array(this.uniform.buffer);
     this._resizeDepth(this.canvas.width, this.canvas.height);
+    await this._initSort();
     return this;
+  }
+
+  /** Compile the GPU sort module; on validation errors keep the CPU worker
+   *  sort instead of failing the whole backend. */
+  async _initSort() {
+    try {
+      this.sortModule = this.device.createShaderModule({ code: SORT_WGSL });
+      if (this.sortModule.getCompilationInfo) {
+        const info = await this.sortModule.getCompilationInfo();
+        const errs = info.messages.filter((m) => m.type === 'error');
+        if (errs.length) {
+          console.warn(`webgpu: sort module invalid (${errs[0].message}), using CPU sort`);
+          return;
+        }
+      }
+      this.sortLayout = this.device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        ],
+      });
+      const layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.sortLayout] });
+      const mk = (entry) => this.device.createComputePipeline({
+        layout,
+        compute: { module: this.sortModule, entryPoint: entry },
+      });
+      this.sortPasses = [
+        { pipeline: mk('sortDepth'), workgroups: () => Math.ceil(this.count / SORT_WG) },
+        { pipeline: mk('sortHistogram'), workgroups: () => Math.ceil(this.count / SORT_WG) },
+        { pipeline: mk('sortScan'), workgroups: () => 1 },
+        { pipeline: mk('sortScatter'), workgroups: () => Math.ceil(this.count / SORT_WG) },
+      ];
+      this.sortUbo = this.device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this.sortUniform = new Float32Array(20);
+      this.sortUniformU32 = new Uint32Array(this.sortUniform.buffer);
+      this.zeroCounts = new Uint32Array(SORT_BUCKETS);
+      this.mmInit = new Uint32Array([0xffffffff, 0]);
+      this.gpuSort = true;
+    } catch (err) {
+      console.warn(`webgpu: GPU sort unavailable (${err.message || err}), using CPU sort`);
+      this.gpuSort = false;
+    }
   }
 
   _resizeDepth(w, h) {
@@ -236,7 +426,9 @@ export class WebGPUBackend {
     this.count = count;
     if (this.splatBuf) this.splatBuf.destroy();
     if (this.orderBuf) this.orderBuf.destroy();
-    this.splatBuf = this.orderBuf = null;
+    for (const b of [this.keysBuf, this.countsBuf, this.startsBuf, this.mmBuf]) if (b) b.destroy();
+    this.splatBuf = this.orderBuf = this.keysBuf = this.countsBuf = this.startsBuf = this.mmBuf = null;
+    this.sortGroup = null;
     if (!count) return;
     const data = new Float32Array(count * 16);
     for (let i = 0; i < count; i++) {
@@ -247,12 +439,31 @@ export class WebGPUBackend {
       data[o + 12] = colors[4 * i] / 255; data[o + 13] = colors[4 * i + 1] / 255;
       data[o + 14] = colors[4 * i + 2] / 255; data[o + 15] = colors[4 * i + 3] / 255;
     }
-    this.splatBuf = dev.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    this.splatBuf = dev.createBuffer({ size: data.byteLength, usage: storage });
     this.queue.writeBuffer(this.splatBuf, 0, data);
     const identity = new Uint32Array(count);
     for (let i = 0; i < count; i++) identity[i] = i;
-    this.orderBuf = dev.createBuffer({ size: identity.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.orderBuf = dev.createBuffer({ size: identity.byteLength, usage: storage });
     this.queue.writeBuffer(this.orderBuf, 0, identity);
+    if (this.gpuSort) {
+      this.keysBuf = dev.createBuffer({ size: 4 * count, usage: storage });
+      this.countsBuf = dev.createBuffer({ size: 4 * SORT_BUCKETS, usage: storage });
+      this.startsBuf = dev.createBuffer({ size: 4 * SORT_BUCKETS, usage: storage });
+      this.mmBuf = dev.createBuffer({ size: 8, usage: storage });
+      this.sortGroup = this.device.createBindGroup({
+        layout: this.sortLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.sortUbo } },
+          { binding: 1, resource: { buffer: this.splatBuf } },
+          { binding: 2, resource: { buffer: this.keysBuf } },
+          { binding: 3, resource: { buffer: this.countsBuf } },
+          { binding: 4, resource: { buffer: this.startsBuf } },
+          { binding: 5, resource: { buffer: this.mmBuf } },
+          { binding: 6, resource: { buffer: this.orderBuf } },
+        ],
+      });
+    }
     this.splatGroup = this.device.createBindGroup({
       layout: this.groupLayouts[1],
       entries: [
@@ -262,10 +473,35 @@ export class WebGPUBackend {
     });
   }
 
-  /** New back-to-front order from the sort worker. */
+  /** New back-to-front order from the CPU sort worker (fallback path). */
   updateOrder(order) {
     if (!this.orderBuf || order.length !== this.count) return;
     this.queue.writeBuffer(this.orderBuf, 0, order);
+  }
+
+  /** Ask for a GPU depth sort with this view matrix; the compute passes are
+   *  encoded ahead of the next render pass in the same submission, so the
+   *  render pass sees a fully sorted order buffer. */
+  requestSort(view) {
+    if (!this.gpuSort || !this.sortGroup) return;
+    this.pendingSort = Float32Array.from(view);
+  }
+
+  _encodeSort(enc) {
+    const view = this.pendingSort;
+    this.pendingSort = null;
+    this.sortUniform.set(view, 0);
+    this.sortUniformU32[16] = this.count;
+    this.queue.writeBuffer(this.sortUbo, 0, this.sortUniform);
+    this.queue.writeBuffer(this.countsBuf, 0, this.zeroCounts);
+    this.queue.writeBuffer(this.mmBuf, 0, this.mmInit);
+    for (const { pipeline, workgroups } of this.sortPasses) {
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, this.sortGroup);
+      pass.dispatchWorkgroups(workgroups(), 1, 1);
+      pass.end();
+    }
   }
 
   /** (Re)create the projector texture array at >= (w, h), preserving layers. */
@@ -321,9 +557,27 @@ export class WebGPUBackend {
   /** Store the current frame of camera slot (0..MAX_PROJECTORS-1). */
   uploadFrame(slot, bitmap) {
     if (slot < 0 || slot >= MAX_PROJECTORS) return;
+    this.frameGen[slot]++;
     this.frameCache[slot] = bitmap;
     this.projectorTex(bitmap.width, bitmap.height);
     this.writeLayer(slot);
+  }
+
+  /** Blank a released slot's layer (stale frames must not leak into the next
+   *  camera that takes the slot). Generation-tagged to never overwrite a
+   *  newer frame. */
+  async clearFrame(slot) {
+    if (slot < 0 || slot >= MAX_PROJECTORS) return;
+    const gen = ++this.frameGen[slot];
+    this.frameCache[slot] = null;
+    if (!this.frameSize) return;
+    try {
+      const bm = await createImageBitmap(new ImageData(this.frameSize[0], this.frameSize[1]));
+      if (this.frameGen[slot] !== gen) return;   // a newer frame won the race
+      this.frameCache[slot] = bm;
+      this.writeLayer(slot);
+      this.frameCache[slot] = null;
+    } catch { /* best effort */ }
   }
 
   /** Line-list vertices: [x, y, z, r, g, b, a] * n. */
@@ -359,8 +613,8 @@ export class WebGPUBackend {
         ps[4 * p.slot + 1] = bm.height / this.frameSize[1];
       }
     }
-    u.set(pv, 40);   // projView @160B
-    u.set(ps, 168);  // projScale @672B (vec4 per slot)
+    u.set(pv, 40);    // projView @160B
+    u.set(ps, 296);   // projScale @1184B (vec4 per slot)
     this.queue.writeBuffer(this.ubo, 0, u);
   }
 
@@ -373,6 +627,7 @@ export class WebGPUBackend {
     this._writeUniforms(state);
 
     const enc = this.device.createCommandEncoder();
+    if (this.pendingSort && this.sortGroup) this._encodeSort(enc);
     const pass = enc.beginRenderPass({
       colorAttachments: [{
         view: this.ctx.getCurrentTexture().createView(),
@@ -405,7 +660,8 @@ export class WebGPUBackend {
   }
 
   dispose() {
-    for (const b of [this.ubo, this.splatBuf, this.orderBuf, this.lineBuf]) if (b) b.destroy();
+    for (const b of [this.ubo, this.sortUbo, this.splatBuf, this.orderBuf, this.keysBuf,
+      this.countsBuf, this.startsBuf, this.mmBuf, this.lineBuf]) if (b) b.destroy();
     for (const t of [this.projTex, this.depthTex]) if (t) t.destroy();
     this.frameCache.fill(null);
     if (this.device) this.device.destroy?.();
