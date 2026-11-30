@@ -9,3 +9,5 @@ Goal:
    projection. tests/test_pipeline.py must pass.
 3. Run the Modal tests once on T4: `pmodal --minutes 20 -- python -m pytest -q -m modal` and fix failures.
 Fix module bugs where needed, keep interfaces stable. Commit often; do NOT push. End with a summary.
+
+Also honor the 'Performance & platforms' section of AGENTS.md (Windows/macOS/Linux, fast on NVIDIA RTX via a local CUDA backend, WebGPU viewer with WebGL2 fallback).

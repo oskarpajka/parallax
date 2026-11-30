@@ -16,3 +16,5 @@ Rules:
 - Privacy: no face/person identification or tracking.
 - Commit often with `git add -A && git commit -m ...`. Do NOT push. Finish with all work committed and a
   short summary of your design in your last message.
+
+Also honor the 'Performance & platforms' section of AGENTS.md (Windows/macOS/Linux, fast on NVIDIA RTX via a local CUDA backend, WebGPU viewer with WebGL2 fallback).

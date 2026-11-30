@@ -366,7 +366,7 @@ async def filler(S, start_idx=0):
         if branch:
             await best_of(S, f"improve-x{k}", 3, "improve.md", "tests/", branch, f"improve/x{k}", prio=8,
                           max_price=2.0, modal_cap=0.2, focus=random.choice(
-                              ["viewer UX and performance", "pose robustness on real webcam frames",
+                              ["viewer performance on NVIDIA RTX (WebGPU, GPU sort, 1M splats @60fps) with WebGL2 fallback", "local CUDA backend for pose/splat on RTX + cross-platform (Windows/macOS) install", "viewer UX and performance", "pose robustness on real webcam frames",
                                "background extraction quality", "privacy blurring recall", "docs and README",
                                "live projection blending", "error handling in grabber"]))
         else:

@@ -17,3 +17,11 @@ Hard rules
 - Don't commit big binaries except final results (<= 50 MB per file). No secrets in files.
 - Python 3.13; shared deps in requirements.txt are already installed. Images are RGB uint8.
 - Run CPU tests: `python -m pytest -q tests/test_<module>.py`.
+
+Performance & platforms (owner requirement)
+- Must run exceptionally well on Windows, macOS and Linux, and be fast on NVIDIA RTX GPUs (owner has one).
+- Python: pose/splat/blur get a `backend="local"` that uses CUDA (torch/gsplat) when `torch.cuda.is_available()`,
+  then Apple MPS, then CPU; `auto` = local CUDA if present, else Modal, else CPU. No Linux-only assumptions
+  (use pathlib, no shell-isms, ffmpeg via imageio-ffmpeg if not on PATH).
+- Viewer: WebGPU renderer when available with WebGL2 fallback; GPU radix/depth sort in a worker; 60 fps at
+  1080p on RTX-class GPUs with ~1M splats, graceful LOD on laptops/phones; works in Chrome, Edge, Firefox, Safari.

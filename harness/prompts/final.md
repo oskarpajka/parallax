@@ -14,3 +14,5 @@ Steps:
    NEVER save unblurred frames. Add results/{{slug}}/README.md with sources, attributions, terms notes and
    quality notes.
 4. Commit everything (git add -A; commit). Do NOT push. End with a summary of quality and what is missing.
+
+Also honor the 'Performance & platforms' section of AGENTS.md (Windows/macOS/Linux, fast on NVIDIA RTX via a local CUDA backend, WebGPU viewer with WebGL2 fallback).
