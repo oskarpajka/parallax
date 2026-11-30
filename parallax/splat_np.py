@@ -64,8 +64,12 @@ def _cov2d(pose, xyz, scales, rots):
 # ---------------------------------------------------------------- rasterizer
 
 def rasterize(xyz, rgb, opacity, scales, rots, pose, bg=(0.0, 0.0, 0.0),
-              cut=2.5, alpha_min=0.004, aux=None):
+              cut=2.5, alpha_min=0.004, aux=None, sh=None):
     """Render one view. rgb (N,3) in [0,1], opacity (N,) in [0,1], scales (N,3), rots (N,4).
+
+    sh: optional (N, K, 3) INRIA SH coefficients (parallax.splat_sh). When given, the
+    per-splat color is the degree-(K-1... rounded) SH eval at the world-space direction
+    pose.center -> mean (unclamped, as in INRIA) and `rgb` is ignored.
 
     Returns ((H, W, 3) float in [0,1] composite over `bg`, final transmittance (P,)).
     If `aux` is a dict it is filled with the intermediates needed by `backward()`.
@@ -74,6 +78,15 @@ def rasterize(xyz, rgb, opacity, scales, rots, pose, bg=(0.0, 0.0, 0.0),
     N = len(xyz)
     h, w = int(pose.height), int(pose.width)
     bg = np.asarray(bg, F)
+    from_sh = sh is not None
+    if from_sh:
+        from parallax.splat_sh import eval_sh_color
+        sh = np.asarray(sh, np.float32)
+        dirs = (xyz - np.asarray(pose.center, np.float64)).astype(F)
+        dirs /= np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-9)
+        rgb = eval_sh_color(round(sh.shape[1] ** 0.5) - 1, sh, dirs)
+        rgb = np.nan_to_num(rgb, nan=0.0, posinf=1.0, neginf=0.0)
+    rgb = np.asarray(rgb, F)
     if N == 0:
         if aux is not None:
             _fill_empty_aux(aux, N, h, w, rgb, opacity, scales, bg)
@@ -149,7 +162,9 @@ def rasterize(xyz, rgb, opacity, scales, rots, pose, bg=(0.0, 0.0, 0.0),
     flat = pix * L + slot
     a_pad = np.zeros(P * L, F)
     a_pad[flat] = alpha
-    col = np.clip(np.asarray(rgb, F)[gi], 0.0, 1.0)
+    col = np.asarray(rgb, F)[gi]
+    if not from_sh:                      # SH colors are unclamped, as in INRIA
+        col = np.clip(col, 0.0, 1.0)
     c_pad = np.zeros((P * L, 3), F)
     c_pad[flat] = col
 

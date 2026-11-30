@@ -88,7 +88,8 @@ def _pair_indices(u, v, zc, a, b, c, w, h, cut):
     return pix[keep], gi[keep], slot[keep]
 
 
-def rasterize(xyz, rgb, opacity, log_s, quat, view, bg, cut=2.5, alpha_min=0.004):
+def rasterize(xyz, rgb, opacity, log_s, quat, view, bg, cut=2.5, alpha_min=0.004,
+              clamp_rgb=True):
     """Differentiable render of one view. Returns (img (h,w,3), T_final (P,))."""
     K, R, t = view["K"], view["R"], view["t"]
     h, w = int(view["h"]), int(view["w"])
@@ -139,7 +140,9 @@ def rasterize(xyz, rgb, opacity, log_s, quat, view, bg, cut=2.5, alpha_min=0.004
     L = MAX_SLOTS
     flat = pix * L + slot
     a_pad = torch.zeros(P * L, device=xyz.device, dtype=xyz.dtype).index_put((flat,), alpha)
-    col = rgb[gi].clamp(0.0, 1.0)
+    col = rgb[gi]
+    if clamp_rgb:                        # SH colors are unclamped, as in INRIA
+        col = col.clamp(0.0, 1.0)
     c_pad = torch.zeros(P * L, 3, device=xyz.device, dtype=xyz.dtype).index_put(
         (flat,), col).reshape(P, L, 3)
 
@@ -399,7 +402,7 @@ def train(images: dict, poses: dict, points: np.ndarray, colors: np.ndarray,
 
 @torch.no_grad()
 def render(g: dict, pose, bg=None, device=None) -> np.ndarray:
-    """Render a splat dict (read_splat_ply layout) from pose; HxWx3 float [0,1]."""
+    """Render a splat dict (read_splat_ply layout, optional "sh") from pose; HxWx3 float [0,1]."""
     device = device or pick_device()
     view = dict(K=torch.as_tensor(np.asarray(pose.K, np.float32), device=device),
                 R=torch.as_tensor(np.asarray(pose.R, np.float32), device=device),
@@ -411,5 +414,14 @@ def render(g: dict, pose, bg=None, device=None) -> np.ndarray:
     scales = torch.as_tensor(np.clip(np.asarray(g["scales"], np.float32), 1e-9, None), device=device)
     rots = torch.as_tensor(np.asarray(g["rots"], np.float32), device=device)
     bg = torch.as_tensor(np.asarray(bg if bg is not None else (0, 0, 0), np.float32), device=device)
-    img, _ = rasterize(xyz, rgb, opacity, scales.log(), rots, view, bg)
+    clamp_rgb = True
+    sh = g.get("sh")
+    if sh is not None and np.asarray(sh).ndim == 3 and np.asarray(sh).shape[1] > 1:
+        from parallax.splat_sh import eval_sh_color
+        sh_t = torch.as_tensor(np.asarray(sh, np.float32), device=device)
+        dirs = xyz - torch.as_tensor(np.asarray(pose.center, np.float32), device=device)
+        dirs = dirs / dirs.norm(dim=-1, keepdim=True).clamp_min(1e-9)
+        rgb = eval_sh_color(round(sh_t.shape[1] ** 0.5) - 1, sh_t, dirs)
+        clamp_rgb = False
+    img, _ = rasterize(xyz, rgb, opacity, scales.log(), rots, view, bg, clamp_rgb=clamp_rgb)
     return img.cpu().numpy()
