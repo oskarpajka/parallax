@@ -218,7 +218,7 @@ async def cpu(cmd, cwd=ROOT, timeout=900):
     return p.returncode, out.decode(errors="ignore")
 
 
-async def discovery(S, pairs, tag="d", prio=4):
+async def discovery(S, pairs, tag="d", prio=6):
     (RUN / "discovery").mkdir(parents=True, exist_ok=True)
     futs = []
     for i, (city, src) in enumerate(pairs):
