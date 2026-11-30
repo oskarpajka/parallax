@@ -19,6 +19,26 @@ def norm(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())[:24]
 
 
+def dhash(path):
+    import cv2
+    g = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    if g is None:
+        return None
+    g = cv2.resize(g, (17, 16), interpolation=cv2.INTER_AREA)
+    return (g[:, 1:] > g[:, :-1]).flatten()
+
+
+def dedupe(g):
+    """Drop cameras whose frame is near-identical to one already kept (same feed under another URL)."""
+    kept, hs = [], []
+    for c in g:
+        h = dhash(c["frame"]) if c.get("frame") else None
+        if h is not None and any((h != k).sum() < 20 for k in hs):
+            continue
+        kept.append(c); hs.append(h) if h is not None else None
+    return kept
+
+
 def cluster(cams, dist=300):
     par = list(range(len(cams)))
     def f(i):
@@ -99,7 +119,7 @@ def main(top=25):
     cams = [c for c in json.loads((RUN / "cameras.json").read_text()) if c.get("ok")]
     cams = [c for c in cams if isinstance(c.get("lat"), (int, float)) and isinstance(c.get("lon"), (int, float))]
     places = []
-    for g in cluster(cams):
+    for g in map(dedupe, cluster(cams)):
         names = sorted({c.get("place") or c.get("name", "") for c in g}, key=lambda s: -sum(
             (c.get("place") or c.get("name")) == s for c in g))
         places.append({"name": names[0], "city": g[0].get("city", ""), "n": len(g),
